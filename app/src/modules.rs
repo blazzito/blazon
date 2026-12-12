@@ -1,0 +1,128 @@
+//! Los módulos de una barra. Cada uno convierte el estado en elementos, sin
+//! saber en qué borde está la barra ni cómo se dibujan.
+
+use blazon_config::Module;
+use blazon_win::network::Network;
+
+use crate::state::{Scope, State};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub content: Content,
+    pub action: Action,
+    /// Resaltado permanente, como el de la aplicación activa.
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// Símbolo de la fuente de iconos de Windows.
+    Glyph(char),
+    Warning,
+    Clock,
+    App {
+        app: String,
+        windows: usize,
+        flashing: bool,
+    },
+    /// Un escritorio virtual.
+    Dot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Launcher,
+    Desktop(usize),
+    App(String),
+    Tray,
+    Network,
+    Volume,
+    Clock,
+    Session,
+    EditConfig,
+}
+
+/// `scope` elige las aplicaciones que se muestran.
+pub fn items(module: Module, state: &State, scope: Scope) -> Vec<Item> {
+    match module {
+        Module::Launcher => vec![glyph('\u{E71D}', Action::Launcher)],
+        Module::Workspaces => workspaces(state),
+        Module::Tasks => tasks(state, scope),
+        Module::Tray => vec![glyph('\u{E70E}', Action::Tray)],
+        Module::Network => vec![glyph(network_glyph(state.network), Action::Network)],
+        Module::Volume => vec![glyph(volume_glyph(state), Action::Volume)],
+        Module::Clock => vec![Item {
+            content: Content::Clock,
+            action: Action::Clock,
+            active: false,
+        }],
+        Module::Session => vec![glyph('\u{E7E8}', Action::Session)],
+    }
+}
+
+/// Aviso de que algo falla en `config.toml`; pulsarlo abre el archivo.
+pub fn warning() -> Item {
+    Item {
+        content: Content::Warning,
+        action: Action::EditConfig,
+        active: false,
+    }
+}
+
+fn workspaces(state: &State) -> Vec<Item> {
+    (0..state.desktops.count)
+        .map(|index| Item {
+            content: Content::Dot,
+            action: Action::Desktop(index),
+            active: index == state.desktops.current,
+        })
+        .collect()
+}
+
+fn tasks(state: &State, scope: Scope) -> Vec<Item> {
+    state
+        .tiles(scope)
+        .into_iter()
+        .map(|tile| Item {
+            active: tile.windows.iter().any(|window| window.active),
+            content: Content::App {
+                app: tile.app.to_owned(),
+                windows: tile.windows.len(),
+                flashing: tile
+                    .windows
+                    .iter()
+                    .any(|window| state.flashing.contains(&window.hwnd)),
+            },
+            action: Action::App(tile.app.to_owned()),
+        })
+        .collect()
+}
+
+const fn network_glyph(network: Network) -> char {
+    match network {
+        Network::Offline => '\u{F384}',
+        Network::Wifi => '\u{E701}',
+        Network::Wired => '\u{E839}',
+    }
+}
+
+fn volume_glyph(state: &State) -> char {
+    match state.volume {
+        None => '\u{E74F}',
+        Some(level) if level.muted => '\u{E74F}',
+        Some(level) => match level.percent {
+            0 => '\u{E992}',
+            1..=33 => '\u{E993}',
+            34..=66 => '\u{E994}',
+            _ => '\u{E995}',
+        },
+    }
+}
+
+const fn glyph(symbol: char, action: Action) -> Item {
+    Item {
+        content: Content::Glyph(symbol),
+        action,
+        active: false,
+    }
+}

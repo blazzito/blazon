@@ -1,0 +1,490 @@
+//! Dibujo con Direct2D sobre superficies de DirectComposition.
+//!
+//! Cada ventana tiene una sola superficie de su tamaño exacto, sin cadena de
+//! intercambio: el compositor conserva el último dibujo y no hay que repetirlo.
+//!
+//! Se dibuja con WARP, el rasterizador por software de Windows. Cargar el
+//! controlador de la gráfica en el proceso costaba, en una RTX 4070, unos
+//! 50 MB y un hilo suyo que despertaba sin parar; con WARP son 6 MB y reposo
+//! absoluto. Mover y mezclar las superficies lo sigue haciendo la GPU, desde
+//! el compositor.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use anyhow::{Context, Result};
+use blazon_core::{Rect, color::Rgb};
+use blazon_win::apps;
+use windows::{
+    Win32::{
+        Foundation::{HMODULE, HWND, POINT},
+        Graphics::{
+            Direct2D::{
+                Common::{
+                    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_PIXEL_FORMAT,
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
+                D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+                ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+            },
+            Direct3D::D3D_DRIVER_TYPE_WARP,
+            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+            DirectComposition::{
+                DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface,
+                IDCompositionTarget, IDCompositionVisual2,
+            },
+            DirectWrite::{
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+            },
+            Dxgi::{
+                Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM},
+                IDXGIDevice,
+            },
+        },
+    },
+    core::{HSTRING, Interface, PCWSTR, w},
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::icons::{Icons, Lookup};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Font {
+    Strong,
+    Small,
+    Symbols,
+    // Los del launcher, alineados a la izquierda.
+    Input,
+    Row,
+    Hint,
+}
+
+impl Font {
+    const fn size(self) -> f32 {
+        match self {
+            Self::Strong => 13.0,
+            Self::Small => 11.0,
+            Self::Symbols => 16.0,
+            Self::Input => 18.0,
+            Self::Row => 14.0,
+            Self::Hint => 12.0,
+        }
+    }
+
+    const fn weight(self) -> DWRITE_FONT_WEIGHT {
+        match self {
+            Self::Strong => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            _ => DWRITE_FONT_WEIGHT_NORMAL,
+        }
+    }
+
+    const fn is_leading(self) -> bool {
+        matches!(self, Self::Input | Self::Row | Self::Hint)
+    }
+}
+
+pub struct Gpu {
+    composition: IDCompositionDesktopDevice,
+    write: IDWriteFactory,
+    /// Familia del texto; los símbolos usan siempre la de Windows.
+    font: HSTRING,
+    formats: RefCell<HashMap<(Font, u32), IDWriteTextFormat>>,
+    icons: Icons,
+}
+
+pub struct Canvas {
+    target: IDCompositionTarget,
+    visual: IDCompositionVisual2,
+    surface: IDCompositionSurface,
+    size: (i32, i32),
+}
+
+/// Dibuja en una superficie, en píxeles físicos desde su esquina.
+pub struct Painter<'a> {
+    gpu: &'a Gpu,
+    context: ID2D1DeviceContext,
+    scale: f32,
+}
+
+impl Gpu {
+    pub fn new(font: &str) -> Result<Self> {
+        // SAFETY: Creación estándar de dispositivos; los punteros de salida
+        // apuntan a variables locales vivas.
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let dxgi: IDXGIDevice = d3d.context("sin dispositivo Direct3D")?.cast()?;
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d: ID2D1Device = factory.CreateDevice(&dxgi)?;
+            Ok(Self {
+                composition: DCompositionCreateDevice2(&d2d)?,
+                write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                font: font.into(),
+                formats: RefCell::default(),
+                icons: Icons::new(),
+            })
+        }
+    }
+
+    pub fn canvas(&self, hwnd: HWND, size: (i32, i32)) -> Result<Canvas> {
+        // SAFETY: `hwnd` es una ventana viva de este proceso.
+        unsafe {
+            let target = self.composition.CreateTargetForHwnd(hwnd, true)?;
+            let visual = self.composition.CreateVisual()?;
+            let surface = self.surface(size)?;
+            visual.SetContent(&surface)?;
+            target.SetRoot(&visual)?;
+            Ok(Canvas {
+                target,
+                visual,
+                surface,
+                size,
+            })
+        }
+    }
+
+    fn surface(&self, (width, height): (i32, i32)) -> Result<IDCompositionSurface> {
+        // SAFETY: Solo recibe valores.
+        Ok(unsafe {
+            self.composition.CreateSurface(
+                width.max(1) as u32,
+                height.max(1) as u32,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )?
+        })
+    }
+
+    pub fn resize(&self, canvas: &mut Canvas, size: (i32, i32)) -> Result<()> {
+        if canvas.size != size {
+            canvas.surface = self.surface(size)?;
+            canvas.size = size;
+            // SAFETY: Ambos objetos pertenecen a este dispositivo.
+            unsafe { canvas.visual.SetContent(&canvas.surface)? };
+        }
+        Ok(())
+    }
+
+    /// Borra la superficie y la dibuja con `paint`. Falta [`Gpu::present`]
+    /// para verla.
+    pub fn draw(
+        &self,
+        canvas: &Canvas,
+        scale: f32,
+        paint: impl FnOnce(&Painter) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = POINT::default();
+        // SAFETY: Cada BeginDraw que tiene éxito se cierra con EndDraw.
+        unsafe {
+            let context: ID2D1DeviceContext = canvas.surface.BeginDraw(None, &mut offset)?;
+            // El compositor puede alojar varias superficies en una misma
+            // textura: todo se dibuja desplazado hasta la nuestra.
+            context.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            context.Clear(Some(&D2D1_COLOR_F::default()));
+            let painted = paint(&Painter {
+                gpu: self,
+                context,
+                scale,
+            });
+            canvas.surface.EndDraw()?;
+            painted
+        }
+    }
+
+    pub fn set_font(&mut self, font: &str) {
+        if self.font.to_string_lossy() != font {
+            self.font = font.into();
+            self.formats.borrow_mut().clear();
+        }
+    }
+
+    /// Recoge los iconos que han terminado de cargar.
+    pub fn receive_icons(&self) -> bool {
+        self.icons.receive()
+    }
+
+    pub fn present(&self) -> Result<()> {
+        // SAFETY: Sin parámetros.
+        unsafe { self.composition.Commit()? };
+        Ok(())
+    }
+
+    /// Ancho y alto de un texto, en píxeles físicos.
+    pub fn measure(&self, text: &str, font: Font, scale: f32) -> (f32, f32) {
+        // Con un ancho justo, el texto se recortaría al medirlo.
+        const UNLIMITED: f32 = 100_000.0;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let measured = self.format(font, scale).and_then(|format| {
+            // SAFETY: `metrics` es local.
+            unsafe {
+                self.write
+                    .CreateTextLayout(&text, &format, UNLIMITED, UNLIMITED)?
+                    .GetMetrics(&mut metrics)?;
+            }
+            Ok(())
+        });
+        // Un fallo aquí se repetirá al dibujar, y se trata allí.
+        match measured {
+            Ok(()) => (metrics.widthIncludingTrailingWhitespace, metrics.height),
+            Err(_) => (0.0, 0.0),
+        }
+    }
+
+    fn format(&self, font: Font, scale: f32) -> Result<IDWriteTextFormat> {
+        let key = (font, scale.to_bits());
+        if let Some(format) = self.formats.borrow().get(&key) {
+            return Ok(format.clone());
+        }
+        // SAFETY: Las cadenas viven durante la llamada.
+        let format = unsafe {
+            let format = self.write.CreateTextFormat(
+                match font {
+                    Font::Symbols => w!("Segoe Fluent Icons"),
+                    _ => PCWSTR(self.font.as_ptr()),
+                },
+                None,
+                font.weight(),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font.size() * scale,
+                w!(""),
+            )?;
+            if font.is_leading() {
+                // Lo que no cabe acaba en puntos suspensivos.
+                let sign = self.write.CreateEllipsisTrimmingSign(&format)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                format.SetTrimming(&trimming, &sign)?;
+            } else {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            }
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format
+        };
+        self.formats.borrow_mut().insert(key, format.clone());
+        Ok(format)
+    }
+}
+
+impl Painter<'_> {
+    pub fn fill(&self, area: Rect, radius: f32, color: Rgb, opacity: f32) -> Result<()> {
+        let brush = self.brush(color, opacity)?;
+        let shape = D2D1_ROUNDED_RECT {
+            rect: rect_f(area),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: El contexto está entre BeginDraw y EndDraw.
+        unsafe { self.context.FillRoundedRectangle(&shape, &brush) };
+        Ok(())
+    }
+
+    /// Lo que queda fuera de un círculo, hasta el doble de su radio.
+    pub fn outside_arc(
+        &self,
+        (x, y): (i32, i32),
+        radius: i32,
+        color: Rgb,
+        opacity: f32,
+    ) -> Result<()> {
+        let brush = self.brush(color, opacity)?;
+        let radius = radius as f32;
+        let ring = D2D1_ELLIPSE {
+            point: Vector2 {
+                X: x as f32,
+                Y: y as f32,
+            },
+            radiusX: radius * 1.5,
+            radiusY: radius * 1.5,
+        };
+        // SAFETY: Igual que en `fill`.
+        unsafe { self.context.DrawEllipse(&ring, &brush, radius, None) };
+        Ok(())
+    }
+
+    pub fn glyph(&self, symbol: char, area: Rect, color: Rgb) -> Result<()> {
+        let mut buffer = [0; 4];
+        let text = symbol.encode_utf8(&mut buffer);
+        self.label(text, Font::Symbols, area, color, 1.0)
+    }
+
+    /// Borde de un píxel lógico, por dentro de `area`.
+    pub fn outline(&self, area: Rect, radius: f32, color: Rgb, opacity: f32) -> Result<()> {
+        let brush = self.brush(color, opacity)?;
+        let half = self.scale / 2.0;
+        let rect = rect_f(area);
+        let shape = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + half,
+                top: rect.top + half,
+                right: rect.right - half,
+                bottom: rect.bottom - half,
+            },
+            radiusX: (radius - half).max(0.0),
+            radiusY: (radius - half).max(0.0),
+        };
+        // SAFETY: Igual que en `fill`.
+        unsafe {
+            self.context
+                .DrawRoundedRectangle(&shape, &brush, self.scale, None);
+        }
+        Ok(())
+    }
+
+    /// Lo que pinte `paint` fuera de `area` no se ve.
+    pub fn clipped(&self, area: Rect, paint: impl FnOnce() -> Result<()>) -> Result<()> {
+        // SAFETY: El recorte se retira siempre, también si `paint` falla.
+        unsafe {
+            self.context
+                .PushAxisAlignedClip(&rect_f(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            let painted = paint();
+            self.context.PopAxisAlignedClip();
+            painted
+        }
+    }
+
+    /// Líneas apiladas y centradas en conjunto.
+    pub fn lines(&self, lines: &[(String, Font)], area: Rect, color: Rgb) -> Result<()> {
+        let heights: Vec<i32> = lines
+            .iter()
+            .map(|(text, font)| self.gpu.measure(text, *font, self.scale).1.round() as i32)
+            .collect();
+        let mut top = area.top + (area.height() - heights.iter().sum::<i32>()) / 2;
+        for ((text, font), height) in lines.iter().zip(heights) {
+            let line = Rect {
+                top,
+                bottom: top + height,
+                ..area
+            };
+            self.label(text, *font, line, color, 1.0)?;
+            top += height;
+        }
+        Ok(())
+    }
+
+    /// `fallback` es el color del símbolo que se usa si no tiene icono.
+    pub fn icon(&self, app: &str, area: Rect, fallback: Rgb) -> Result<()> {
+        let icon = match self
+            .gpu
+            .icons
+            .get(app, area.width(), |icon| self.upload(icon))?
+        {
+            Lookup::Ready(icon) => icon,
+            Lookup::Loading => return Ok(()),
+            // Símbolo genérico de aplicación.
+            Lookup::Missing => return self.glyph('\u{ECAA}', area, fallback),
+        };
+        let target = rect_f(area);
+        // SAFETY: Igual que en `fill`.
+        unsafe {
+            self.context.DrawBitmap(
+                &icon,
+                Some(&target),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn label(
+        &self,
+        text: &str,
+        font: Font,
+        area: Rect,
+        color: Rgb,
+        opacity: f32,
+    ) -> Result<()> {
+        let format = self.gpu.format(font, self.scale)?;
+        let brush = self.brush(color, opacity)?;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: Igual que en `fill`.
+        unsafe {
+            self.context.DrawText(
+                &text,
+                &format,
+                &rect_f(area),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
+    fn brush(&self, Rgb { r, g, b }: Rgb, a: f32) -> Result<ID2D1SolidColorBrush> {
+        // SAFETY: El color es local y se copia.
+        Ok(unsafe {
+            self.context
+                .CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?
+        })
+    }
+
+    fn upload(&self, icon: &apps::Icon) -> Result<ID2D1Bitmap1> {
+        let properties = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let size = D2D_SIZE_U {
+            width: icon.size,
+            height: icon.size,
+        };
+        // SAFETY: `pixels` tiene `size * size` píxeles de 4 bytes.
+        Ok(unsafe {
+            self.context.CreateBitmap(
+                size,
+                Some(icon.pixels.as_ptr().cast()),
+                icon.size * 4,
+                &properties,
+            )?
+        })
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: Desvincula el árbol visual de la ventana.
+        unsafe {
+            let _ = self.target.SetRoot(None);
+        }
+    }
+}
+
+const fn rect_f(area: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: area.left as f32,
+        top: area.top as f32,
+        right: area.right as f32,
+        bottom: area.bottom as f32,
+    }
+}

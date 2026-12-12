@@ -1,0 +1,538 @@
+//! Una barra: su ventana, su espacio reservado y sus elementos.
+
+use anyhow::Result;
+use blazon_config::{Bar as BarConfig, Mode, Tasks, Visibility};
+use blazon_core::{Edge, Rect, layout, scale};
+use blazon_win::{appbar::AppBar, monitors::Monitor};
+use windows::{
+    Graphics::SizeInt32,
+    Win32::{
+        Foundation::{HINSTANCE, HWND, POINT},
+        Graphics::Gdi::HMONITOR,
+        UI::WindowsAndMessaging::GetCursorPos,
+    },
+};
+
+use crate::{
+    BAR_CLASS,
+    blur::{Backdrop, Blur},
+    events::WM_APPBAR,
+    log,
+    modules::{self, Action, Content, Item},
+    render::{Canvas, Font, Gpu, Painter},
+    state::{Scope, State},
+    window::Window,
+};
+
+// Medidas en píxeles lógicos.
+const PADDING: i32 = 6;
+const GAP: i32 = 2;
+const DOT: i32 = 18;
+const DOT_ACTIVE: i32 = 32;
+const DOT_THICKNESS: i32 = 8;
+/// Lo que queda a la vista de una barra oculta, para poder llamarla.
+const PEEK: i32 = 2;
+
+pub struct Bar {
+    // Se sueltan en este orden: superficie, reserva, desenfoque y ventana.
+    canvas: Canvas,
+    appbar: AppBar,
+    backdrop: Option<Backdrop>,
+    window: Window,
+    config: BarConfig,
+    edge: Edge,
+    monitor: Monitor,
+    /// Franja concedida por Explorer, márgenes incluidos.
+    strip: Rect,
+    rect: Rect,
+    items: Vec<(Item, Rect)>,
+    hover: Option<usize>,
+    /// Hay algo a pantalla completa en este monitor: no se dibuja.
+    covered: bool,
+    /// Solo con `autohide`.
+    tucked: bool,
+}
+
+impl Bar {
+    /// Aparece ya en su sitio previsto; falta [`Bar::place`] para reservarlo.
+    pub fn new(
+        gpu: &Gpu,
+        blur: Option<&Blur>,
+        instance: HINSTANCE,
+        config: BarConfig,
+        edge: Edge,
+        monitor: Monitor,
+        state: &State,
+    ) -> Result<Self> {
+        let start = Rect {
+            right: monitor.rect.left + 1,
+            bottom: monitor.rect.top + 1,
+            ..monitor.rect
+        };
+        let window = Window::new(instance, BAR_CLASS, start)?;
+        let backdrop = match blur {
+            Some(blur) if config.blur && config.opacity < 1.0 => blur
+                .attach(window.hwnd())
+                .inspect_err(|error| log(&format!("barra sin desenfoque: {error:#}")))
+                .ok(),
+            _ => None,
+        };
+        let mut bar = Self {
+            canvas: gpu.canvas(window.hwnd(), (1, 1))?,
+            appbar: AppBar::register(window.hwnd(), WM_APPBAR),
+            backdrop,
+            window,
+            tucked: config.visibility == Visibility::Autohide,
+            config,
+            edge,
+            monitor,
+            strip: Rect::default(),
+            rect: Rect::default(),
+            items: Vec::new(),
+            hover: None,
+            covered: false,
+        };
+        bar.strip = bar.edge().strip(monitor.rect, bar.thickness());
+        bar.refresh(gpu, state)?;
+        bar.window.show();
+        Ok(bar)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.window.hwnd()
+    }
+
+    pub fn monitor(&self) -> HMONITOR {
+        self.monitor.handle
+    }
+
+    /// Pantalla a la que se limitan las ventanas, si no las muestra todas.
+    pub fn tasks_monitor(&self) -> Option<HMONITOR> {
+        self.scope().monitor
+    }
+
+    fn scope(&self) -> Scope {
+        let everything = match self.config.tasks {
+            Tasks::All => true,
+            Tasks::Main => self.monitor.is_primary(),
+            Tasks::Monitor => false,
+        };
+        Scope {
+            monitor: (!everything).then_some(self.monitor.handle),
+            unopened: everything || self.config.tasks == Tasks::Monitor,
+        }
+    }
+
+    /// Pide su sitio a Explorer y, si no es el que tenía, se mueve a él.
+    /// Explorer avisa muchas veces sin que cambie nada.
+    pub fn place(&mut self, gpu: &Gpu, state: &State) -> Result<()> {
+        let thickness = self.thickness();
+        let strip = if self.config.visibility == Visibility::Always {
+            self.appbar
+                .reserve(self.monitor.rect, self.edge(), thickness)
+        } else {
+            self.edge().strip(self.monitor.rect, thickness)
+        };
+        if strip == self.strip {
+            return Ok(());
+        }
+        self.strip = strip;
+        self.refresh(gpu, state)
+    }
+
+    /// Reserva de nuevo el espacio, por si Windows lo ha olvidado.
+    pub fn reclaim(&mut self, gpu: &Gpu, state: &State) -> Result<()> {
+        self.appbar.forget();
+        self.place(gpu, state)
+    }
+
+    /// Recalcula los elementos y su posición, y dibuja.
+    pub fn refresh(&mut self, gpu: &Gpu, state: &State) -> Result<()> {
+        if self.covered {
+            return Ok(());
+        }
+        let vertical = self.edge().is_vertical();
+        let groups = self.groups(state);
+        let lengths = groups.each_ref().map(|group| {
+            group
+                .iter()
+                .map(|item| self.length(gpu, state, item))
+                .collect::<Vec<i32>>()
+        });
+        let (padding, gap) = (self.px(PADDING), self.px(GAP));
+
+        let mut rect = self.strip.inset(self.margin());
+        let available = if vertical {
+            rect.height()
+        } else {
+            rect.width()
+        };
+        let mut length = available;
+        if self.config.mode == Mode::Island {
+            length = layout::fit(padding, gap, &lengths).min(available);
+            let offset = (available - length) / 2;
+            if vertical {
+                rect.top += offset;
+                rect.bottom = rect.top + length;
+            } else {
+                rect.left += offset;
+                rect.right = rect.left + length;
+            }
+        }
+
+        let positions = layout::arrange(length, padding, gap, &lengths);
+        self.items.clear();
+        for ((items, lengths), starts) in groups.into_iter().zip(&lengths).zip(&positions) {
+            for ((item, &length), &start) in items.into_iter().zip(lengths).zip(starts) {
+                let area = if vertical {
+                    Rect {
+                        left: 0,
+                        top: start,
+                        right: rect.width(),
+                        bottom: start + length,
+                    }
+                } else {
+                    Rect {
+                        left: start,
+                        top: 0,
+                        right: start + length,
+                        bottom: rect.height(),
+                    }
+                };
+                self.items.push((item, area));
+            }
+        }
+        if self.hover.is_some_and(|index| index >= self.items.len()) {
+            self.hover = None;
+        }
+
+        if rect != self.rect {
+            self.rect = rect;
+            self.move_window()?;
+            gpu.resize(&mut self.canvas, (rect.width(), rect.height()))?;
+            if let Some(backdrop) = &self.backdrop {
+                let size = SizeInt32 {
+                    Width: rect.width(),
+                    Height: rect.height(),
+                };
+                backdrop.resize(size, self.radius())?;
+            }
+        }
+        self.draw(gpu, state)
+    }
+
+    /// Elemento y acción bajo un punto de la ventana.
+    pub fn action_at(&self, x: i32, y: i32) -> Option<&Action> {
+        self.index_at(x, y).map(|index| &self.items[index].0.action)
+    }
+
+    /// Acción del elemento bajo el puntero.
+    pub fn hovered(&self) -> Option<&Action> {
+        self.hover.map(|index| &self.items[index].0.action)
+    }
+
+    pub fn pointer(&mut self, gpu: &Gpu, state: &State, at: Option<(i32, i32)>) -> Result<()> {
+        if self.tucked && at.is_some() {
+            self.tucked = false;
+            self.move_window()?;
+        }
+        let hover = at.and_then(|(x, y)| self.index_at(x, y));
+        if hover == self.hover || self.covered {
+            return Ok(());
+        }
+        self.hover = hover;
+        self.draw(gpu, state)
+    }
+
+    pub fn autohides(&self) -> bool {
+        self.config.visibility == Visibility::Autohide
+    }
+
+    /// Esconde la barra, salvo que el puntero haya vuelto.
+    pub fn tuck(&mut self) -> Result<()> {
+        let mut pointer = POINT::default();
+        // SAFETY: Estructura local.
+        unsafe { GetCursorPos(&mut pointer)? };
+        if self.autohides() && !self.tucked && !self.rect.contains(pointer.x, pointer.y) {
+            self.tucked = true;
+            self.move_window()?;
+        }
+        Ok(())
+    }
+
+    /// Se aparta de las aplicaciones a pantalla completa, y vuelve después.
+    pub fn set_covered(&mut self, gpu: &Gpu, state: &State, covered: bool) -> Result<()> {
+        if covered == self.covered {
+            return Ok(());
+        }
+        self.covered = covered;
+        self.window.set_on_top(!covered)?;
+        self.refresh(gpu, state)
+    }
+
+    fn groups(&self, state: &State) -> [Vec<Item>; 3] {
+        let scope = self.scope();
+        let mut groups = [&self.config.start, &self.config.center, &self.config.end].map(|group| {
+            group
+                .iter()
+                .flat_map(|&module| modules::items(module, state, scope))
+                .collect::<Vec<Item>>()
+        });
+        if state.warning().is_some() {
+            groups[0].push(modules::warning());
+        }
+        groups
+    }
+
+    /// Lo que ocupa un elemento a lo largo de la barra.
+    fn length(&self, gpu: &Gpu, state: &State, item: &Item) -> i32 {
+        match &item.content {
+            Content::Glyph(_) | Content::Warning => self.px((self.config.size * 5 / 6).max(30)),
+            Content::App { .. } => self.px(self.config.size - 2),
+            Content::Dot if item.active => self.px(DOT_ACTIVE),
+            Content::Dot => self.px(DOT),
+            Content::Clock => {
+                let lines = self.clock(state);
+                let along = lines.iter().map(|(text, font)| {
+                    let (width, height) = gpu.measure(text, *font, self.scale());
+                    if self.edge().is_vertical() {
+                        height
+                    } else {
+                        width
+                    }
+                });
+                let length = if self.edge().is_vertical() {
+                    along.sum::<f32>()
+                } else {
+                    along.fold(0.0, f32::max)
+                };
+                length.ceil() as i32 + self.px(16)
+            }
+        }
+    }
+
+    /// Líneas del reloj según el sitio que haya.
+    fn clock(&self, state: &State) -> Vec<(String, Font)> {
+        if self.edge().is_vertical() {
+            return state
+                .time
+                .split([':', ' ', '\u{202F}', '\u{A0}'])
+                .filter(|part| !part.is_empty())
+                .map(|part| (part.to_owned(), Font::Strong))
+                .collect();
+        }
+        let both = !state.date.is_empty();
+        if both && self.config.size >= 40 {
+            return vec![
+                (state.time.clone(), Font::Strong),
+                (state.date.clone(), Font::Small),
+            ];
+        }
+        let text = if both {
+            format!("{}   {}", state.date, state.time)
+        } else {
+            state.time.clone()
+        };
+        vec![(text, Font::Strong)]
+    }
+
+    fn draw(&self, gpu: &Gpu, state: &State) -> Result<()> {
+        let palette = &state.palette;
+        gpu.draw(&self.canvas, self.scale(), |painter| {
+            let area = Rect {
+                left: 0,
+                top: 0,
+                right: self.rect.width(),
+                bottom: self.rect.height(),
+            };
+            painter.fill(
+                area,
+                self.radius() as f32,
+                palette.background,
+                self.opacity(),
+            )?;
+            for (index, (item, area)) in self.items.iter().enumerate() {
+                self.draw_item(painter, state, item, *area, self.hover == Some(index))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn draw_item(
+        &self,
+        painter: &Painter,
+        state: &State,
+        item: &Item,
+        area: Rect,
+        hover: bool,
+    ) -> Result<()> {
+        let palette = &state.palette;
+        if item.content != Content::Dot && (hover || item.active) {
+            let tint = if hover { 0.14 } else { 0.08 };
+            let inset = area.inset(self.px(3));
+            painter.fill(inset, self.px(8) as f32, palette.text, tint)?;
+        }
+        match &item.content {
+            Content::Glyph(symbol) => painter.glyph(*symbol, area, palette.text),
+            Content::Warning => painter.glyph('\u{E7BA}', area, palette.attention),
+            Content::Clock => {
+                let lines = self.clock(state);
+                painter.lines(&lines, area, palette.text)
+            }
+            Content::Dot => {
+                let mark = centered(
+                    area,
+                    self.px(DOT_THICKNESS),
+                    self.px(if item.active {
+                        DOT_ACTIVE - 10
+                    } else {
+                        DOT_THICKNESS
+                    }),
+                    self.edge().is_vertical(),
+                );
+                let (color, opacity) = match (item.active, hover) {
+                    (true, _) => (palette.accent, 1.0),
+                    (false, true) => (palette.text, 0.7),
+                    (false, false) => (palette.text, 0.35),
+                };
+                painter.fill(mark, self.px(DOT_THICKNESS) as f32 / 2.0, color, opacity)
+            }
+            Content::App {
+                app,
+                windows,
+                flashing,
+            } => {
+                let side = self.px(self.config.size / 2);
+                painter.icon(app, centered(area, side, side, false), palette.text)?;
+                if *windows == 0 {
+                    return Ok(());
+                }
+                let (color, opacity) = match (flashing, item.active) {
+                    (true, _) => (palette.attention, 1.0),
+                    (false, true) => (palette.accent, 1.0),
+                    (false, false) => (palette.text, 0.45),
+                };
+                let length = self.px(match (item.active, windows) {
+                    (true, _) => 16,
+                    (false, 1) => 5,
+                    (false, _) => 10,
+                });
+                let mark = self.marker(area, length);
+                painter.fill(mark, self.px(3) as f32 / 2.0, color, opacity)
+            }
+        }
+    }
+
+    /// Marca de "abierta", en el lado del elemento que da al borde.
+    fn marker(&self, area: Rect, length: i32) -> Rect {
+        let thickness = self.px(3);
+        let middle = centered(area, thickness, length, self.edge().is_vertical());
+        let side = self.edge().strip(area.inset(self.px(4)), thickness);
+        if self.edge().is_vertical() {
+            Rect {
+                left: side.left,
+                right: side.right,
+                ..middle
+            }
+        } else {
+            Rect {
+                top: side.top,
+                bottom: side.bottom,
+                ..middle
+            }
+        }
+    }
+
+    fn move_window(&self) -> Result<()> {
+        let rect = if self.tucked {
+            let edge = self.edge().strip(self.monitor.rect, self.px(PEEK));
+            if self.edge().is_vertical() {
+                Rect {
+                    left: edge.left,
+                    right: edge.right,
+                    ..self.rect
+                }
+            } else {
+                Rect {
+                    top: edge.top,
+                    bottom: edge.bottom,
+                    ..self.rect
+                }
+            }
+        } else {
+            self.rect
+        };
+        self.window.set_rect(rect)
+    }
+
+    fn index_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|(_, area)| area.contains(x, y))
+            .filter(|_| !self.tucked)
+    }
+
+    fn edge(&self) -> Edge {
+        self.edge
+    }
+
+    /// Grosor de la franja reservada, márgenes incluidos.
+    fn thickness(&self) -> i32 {
+        self.px(self.config.size) + self.margin() * 2
+    }
+
+    fn margin(&self) -> i32 {
+        match self.config.mode {
+            Mode::Docked => 0,
+            Mode::Floating | Mode::Island => self.px(self.config.margin),
+        }
+    }
+
+    /// Franja que ocupa en su borde, si está pegada a él y siempre a la vista.
+    pub fn docked_strip(&self) -> Option<(Edge, Rect)> {
+        let fixed = self.config.mode == Mode::Docked && !self.autohides();
+        fixed.then(|| (self.edge(), self.strip))
+    }
+
+    /// Sin el desenfoque que pide el tema, un fondo muy transparente no se
+    /// leería: se hace casi opaco.
+    pub fn opacity(&self) -> f32 {
+        if self.config.blur && self.backdrop.is_none() {
+            self.config.opacity.max(0.92)
+        } else {
+            self.config.opacity
+        }
+    }
+
+    fn radius(&self) -> i32 {
+        match self.config.mode {
+            Mode::Docked => 0,
+            Mode::Floating | Mode::Island => self.px(self.config.radius),
+        }
+    }
+
+    fn px(&self, logical: i32) -> i32 {
+        scale(logical, self.monitor.dpi)
+    }
+
+    fn scale(&self) -> f32 {
+        self.monitor.dpi as f32 / 96.0
+    }
+}
+
+/// Rectángulo centrado en `area`; `length` va a lo largo de la barra.
+fn centered(area: Rect, thickness: i32, length: i32, vertical: bool) -> Rect {
+    let (width, height) = if vertical {
+        (thickness, length)
+    } else {
+        (length, thickness)
+    };
+    let left = area.left + (area.width() - width) / 2;
+    let top = area.top + (area.height() - height) / 2;
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}

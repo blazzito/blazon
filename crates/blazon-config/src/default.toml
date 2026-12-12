@@ -1,0 +1,70 @@
+# Configuración de Blazon. Los cambios se aplican al guardar.
+# Si hay un error, se mantiene la configuración anterior y la barra avisa.
+
+# "floating", "island", "dock", "frame", "minimal", "classic", o el nombre de
+# un archivo tuyo en la carpeta themes, junto a este.
+theme = "floating"
+
+# Lo que escribas aquí abajo manda sobre el tema. Quita el # para usarlo.
+
+# Oculta la barra de Windows mientras Blazon está abierto.
+# hide_windows_taskbar = true
+
+[colors]
+# De dónde sale el color: "wallpaper" (el fondo), "windows" (el acento del
+# sistema), un color como "#7aa2f7" o una imagen: 'C:\Fotos\mar.jpg' (con ').
+source = "wallpaper"
+# "auto" sigue a Windows; "dark" y "light" lo fijan.
+mode = "auto"
+# Cuánto se tiñe el fondo: de 0.0 (gris) a 1.0.
+tint = 0.7
+# Para fijar colores sueltos:
+# background = "#101018"
+# text = "#f0f0f5"
+# accent = "#7aa2f7"
+
+# [clock]
+# Formatos de Windows: d M y para la fecha, h H m s t para la hora.
+# time = "HH:mm"          # vacío = formato regional
+# date = "ddd d MMM"      # vacío = sin fecha
+
+# [launcher]
+# El buscador de aplicaciones. Teclas: letras, números, f1 a f24, space, enter,
+# tab, home e insert, con ctrl, alt, shift o win. Vacío = sin atajo.
+# shortcut = "alt+shift+space"
+# Abrirlo también con la tecla Windows sola, en lugar del menú Inicio. Para eso
+# Blazon tiene que mirar el teclado: algunos juegos en línea pueden recelar.
+# windows_key = false
+# width = 640
+# rows = 8                # resultados a la vista
+# radius = 16
+# opacity = 0.85
+# blur = true
+
+# Órdenes propias, para abrir programas, carpetas o páginas:
+# [launcher.commands]
+# "Mis proyectos" = 'D:\Proyectos'
+# "Terminal aquí" = 'wt.exe -d D:\Proyectos'
+
+# [style]
+# font = "Segoe UI Variable Text"
+
+# Definir barras aquí sustituye a todas las del tema. Estos son los valores
+# iniciales; puedes repetir [[bar]] para tener varias.
+# [[bar]]
+# monitor = "all"         # "all", "primary" o un número: 1, 2...
+# edge = "bottom"         # "bottom", "top", "left", "right"; con varios monitores,
+#                         # "outer" es el lado de fuera e "inner" el contrario
+# mode = "floating"       # "docked" pegada, "floating" separada, "island" ajustada al contenido
+# visibility = "always"   # "always" o "autohide"
+# size = 48               # grosor, en píxeles lógicos
+# margin = 8              # separación en "floating" e "island"
+# radius = 14             # esquinas en "floating" e "island"
+# opacity = 0.8           # de 0.0 a 1.0
+# blur = true             # desenfoca lo de detrás; requiere las transparencias de Windows
+# tasks = "main"          # "main": todas en el monitor principal; en los demás, solo lo abierto en ellos
+#                         # "all": todas en cada barra
+#                         # "monitor": en cada barra, las fijadas y lo abierto en su pantalla
+# start = ["launcher", "workspaces"]
+# center = ["tasks"]
+# end = ["tray", "network", "volume", "clock", "session"]

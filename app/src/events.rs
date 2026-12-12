@@ -1,0 +1,421 @@
+//! Cola de eventos del shell.
+//!
+//! Windows puede llamar a los procedimientos de ventana desde dentro de otras
+//! API. Tocar el shell ahí lo haría reentrante, así que solo anotan lo que ha
+//! pasado y el bucle principal lo atiende después.
+
+use std::cell::{Cell, RefCell};
+
+use blazon_win::signal::Signal;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+        Controls::WM_MOUSELEAVE,
+        Input::KeyboardAndMouse::{
+            GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
+            VK_SHIFT,
+        },
+        Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED},
+        WindowsAndMessaging::{
+            DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EndMenu, KillTimer,
+            MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
+            RegisterWindowMessageW, SetTimer, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
+            WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED,
+            WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
+        },
+    },
+};
+use windows::core::w;
+
+/// Avisos de Explorer a una barra (`ABN_*`).
+pub const WM_APPBAR: u32 = WM_APP;
+/// Avisos de otros hilos; `wParam` es uno de los códigos de [`signal`].
+const WM_SIGNAL: u32 = WM_APP + 1;
+/// Pide abrir o cerrar el launcher.
+pub const WM_LAUNCHER: u32 = WM_APP + 2;
+
+/// Aviso de `SHELLHOOK`: una ventana parpadea para pedir atención.
+const HSHELL_FLASH: u32 = 0x8006;
+
+const TIMER_CLOCK: usize = 1;
+const TIMER_WINDOWS: usize = 2;
+const TIMER_CONFIG: usize = 3;
+const TIMER_HIDE: usize = 4;
+const TIMER_APPEARANCE: usize = 5;
+
+/// Los cambios de ventanas y archivos llegan en ráfagas: se espera a que
+/// terminen para atenderlas una sola vez.
+const WINDOWS_SETTLE_MS: u32 = 30;
+const CONFIG_SETTLE_MS: u32 = 120;
+const APPEARANCE_SETTLE_MS: u32 = 300;
+const HIDE_DELAY_MS: u32 = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Clock,
+    Displays,
+    ExplorerRestarted,
+    Windows,
+    Flash(HWND),
+    Desktops,
+    Level,
+    AudioDevice,
+    Network,
+    Config,
+    Icons,
+    /// Ha llegado la lista de aplicaciones.
+    Apps,
+    /// Abrir o cerrar el launcher.
+    Launcher,
+    Text(char),
+    Key(Key),
+    /// Una ventana ha perdido el foco, o se le pide que se cierre.
+    Dismiss(HWND),
+    /// Ha cambiado algo del aspecto de Windows, como el fondo o el acento.
+    Appearance,
+    /// Explorer ha movido el espacio reservado de una barra.
+    Place(HWND),
+    Pointer(HWND, i32, i32),
+    PointerLeft(HWND),
+    HideDue(HWND),
+    Click(HWND, Button, i32, i32),
+    /// Muescas de la rueda sobre una barra, en unidades de `WHEEL_DELTA`.
+    Wheel(HWND, i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    /// Código `VK_*`.
+    pub code: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Avisos que llegan desde otros hilos.
+#[derive(Clone, Copy)]
+pub enum Source {
+    Desktops = 1,
+    Level,
+    AudioDevice,
+    Network,
+    Config,
+    Icons,
+    Wallpaper,
+    Seed,
+    Apps,
+}
+
+thread_local! {
+    static QUEUE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    /// Primera mitad de un carácter que ocupa dos mensajes, como un emoji.
+    static SURROGATE: Cell<u16> = const { Cell::new(0) };
+    static CONTROLLER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static MESSAGES: Cell<Registered> = const { Cell::new(Registered { explorer: 0, shell: 0 }) };
+}
+
+/// Mensajes cuyo número asigna Windows al arrancar.
+#[derive(Clone, Copy)]
+struct Registered {
+    explorer: u32,
+    shell: u32,
+}
+
+/// Empieza a recibir los avisos del sistema en la ventana de control.
+pub fn listen(controller: HWND) {
+    CONTROLLER.set(controller);
+    // SAFETY: Registros a nombre de una ventana de este hilo, que los atiende
+    // con su bucle de mensajes hasta que termina el proceso.
+    unsafe {
+        MESSAGES.set(Registered {
+            explorer: RegisterWindowMessageW(w!("TaskbarCreated")),
+            shell: RegisterWindowMessageW(w!("SHELLHOOK")),
+        });
+        let _ = RegisterShellHookWindow(controller);
+        for (first, last) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ] {
+            SetWinEventHook(
+                first,
+                last,
+                None,
+                Some(window_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+        }
+    }
+}
+
+pub fn signal(source: Source) -> Signal {
+    Signal::new(CONTROLLER.get(), WM_SIGNAL, source as usize)
+}
+
+/// Saca todos los eventos pendientes.
+pub fn take() -> Vec<Event> {
+    QUEUE.take()
+}
+
+/// Programa el siguiente cambio del reloj.
+pub fn schedule_clock(milliseconds: u32) {
+    set_timer(CONTROLLER.get(), TIMER_CLOCK, milliseconds);
+}
+
+pub fn schedule_hide(bar: HWND) {
+    set_timer(bar, TIMER_HIDE, HIDE_DELAY_MS);
+}
+
+pub fn windows_may_have_changed() {
+    set_timer(CONTROLLER.get(), TIMER_WINDOWS, WINDOWS_SETTLE_MS);
+}
+
+fn set_timer(hwnd: HWND, id: usize, milliseconds: u32) {
+    // SAFETY: Ventana de este hilo. Repetir el mismo `id` reinicia la espera.
+    unsafe { SetTimer(Some(hwnd), id, milliseconds, None) };
+}
+
+fn push(event: Event) -> LRESULT {
+    QUEUE.with_borrow_mut(|queue| {
+        // De la posición del puntero solo interesa la última.
+        if let Event::Pointer(bar, ..) = event {
+            queue.retain(|old| !matches!(old, Event::Pointer(other, ..) if *other == bar));
+        }
+        let repeats = matches!(
+            event,
+            Event::Click(..) | Event::Wheel(..) | Event::Text(_) | Event::Key(_) | Event::Launcher
+        );
+        if repeats || !queue.contains(&event) {
+            queue.push(event);
+        }
+    });
+    // Los mensajes enviados, al contrario que los encolados, no despiertan el
+    // bucle principal: este sí.
+    // SAFETY: Solo encola un mensaje vacío.
+    unsafe {
+        let _ = PostMessageW(Some(CONTROLLER.get()), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    LRESULT(0)
+}
+
+unsafe extern "system" fn window_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // Cero es la ventana misma, no una parte de ella.
+    if object == 0 {
+        windows_may_have_changed();
+    }
+}
+
+pub unsafe extern "system" fn controller_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_TIMER => match wparam.0 {
+            TIMER_CLOCK => push(Event::Clock),
+            id @ (TIMER_WINDOWS | TIMER_CONFIG | TIMER_APPEARANCE) => {
+                // SAFETY: Temporizador de esta ventana.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), id);
+                }
+                push(match id {
+                    TIMER_WINDOWS => Event::Windows,
+                    TIMER_CONFIG => Event::Config,
+                    _ => Event::Appearance,
+                })
+            }
+            _ => LRESULT(0),
+        },
+        WM_HOTKEY | WM_LAUNCHER => push(Event::Launcher),
+        WM_TIMECHANGE => push(Event::Clock),
+        WM_POWERBROADCAST => {
+            // Al despertar, los temporizadores pueden llegar tarde.
+            push(Event::Clock);
+            push(Event::Displays);
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => push(Event::Displays),
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            set_timer(hwnd, TIMER_APPEARANCE, APPEARANCE_SETTLE_MS);
+            LRESULT(0)
+        }
+        WM_SIGNAL => match wparam.0 {
+            code if code == Source::Desktops as usize => {
+                windows_may_have_changed();
+                push(Event::Desktops)
+            }
+            code if code == Source::Level as usize => push(Event::Level),
+            code if code == Source::AudioDevice as usize => push(Event::AudioDevice),
+            code if code == Source::Network as usize => push(Event::Network),
+            code if code == Source::Icons as usize => push(Event::Icons),
+            code if code == Source::Apps as usize => push(Event::Apps),
+            code if code == Source::Seed as usize => push(Event::Appearance),
+            code if code == Source::Wallpaper as usize => {
+                set_timer(hwnd, TIMER_APPEARANCE, APPEARANCE_SETTLE_MS);
+                LRESULT(0)
+            }
+            _ => {
+                set_timer(hwnd, TIMER_CONFIG, CONFIG_SETTLE_MS);
+                LRESULT(0)
+            }
+        },
+        WM_ENDSESSION => {
+            // Windows puede terminar el proceso en cuanto esto vuelva.
+            if wparam.0 != 0 {
+                blazon_win::taskbar::restore();
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // SAFETY: Termina el bucle de este hilo. Un menú abierto tiene el
+            // suyo, que se tragaría el aviso: hay que cerrarlo antes.
+            unsafe {
+                let _ = EndMenu();
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        _ if message == MESSAGES.get().explorer && message != 0 => push(Event::ExplorerRestarted),
+        _ if message == MESSAGES.get().shell && message != 0 => {
+            if wparam.0 as u32 == HSHELL_FLASH {
+                push(Event::Flash(HWND(lparam.0 as _)));
+            } else {
+                windows_may_have_changed();
+            }
+            LRESULT(0)
+        }
+        // SAFETY: Se reenvía sin cambios.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+pub unsafe extern "system" fn corner_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Se reenvía sin cambios.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+pub unsafe extern "system" fn bar_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(result) = pointer_message(hwnd, message, wparam, lparam) {
+        return result;
+    }
+    match message {
+        WM_APPBAR => match wparam.0 as u32 {
+            ABN_POSCHANGED => push(Event::Place(hwnd)),
+            ABN_FULLSCREENAPP => {
+                windows_may_have_changed();
+                LRESULT(0)
+            }
+            _ => LRESULT(0),
+        },
+        WM_TIMER => {
+            // SAFETY: Temporizador de esta ventana.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wparam.0);
+            }
+            push(Event::HideDue(hwnd))
+        }
+        // Pulsar la barra no le quita el foco a la aplicación activa.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Una barra no se cierra por su cuenta (Alt+F4).
+        WM_CLOSE => LRESULT(0),
+        // SAFETY: Se reenvía sin cambios.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+pub unsafe extern "system" fn launcher_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(result) = pointer_message(hwnd, message, wparam, lparam) {
+        return result;
+    }
+    match message {
+        WM_KEYDOWN => {
+            // SAFETY: Estado del teclado cuando se envió este mensaje.
+            let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
+            push(Event::Key(Key {
+                code: wparam.0 as u16,
+                ctrl: held(VK_CONTROL),
+                shift: held(VK_SHIFT),
+            }))
+        }
+        WM_CHAR => {
+            let unit = wparam.0 as u16;
+            if (0xD800..0xDC00).contains(&unit) {
+                SURROGATE.set(unit);
+                return LRESULT(0);
+            }
+            let units = [SURROGATE.take(), unit];
+            let letters = char::decode_utf16(units).flatten();
+            for letter in letters.filter(|&letter| letter != '\0') {
+                push(Event::Text(letter));
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE if wparam.0 as u32 & 0xFFFF == WA_INACTIVE => push(Event::Dismiss(hwnd)),
+        WM_CLOSE => push(Event::Dismiss(hwnd)),
+        // SAFETY: Se reenvía sin cambios.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+/// Lo que hacen igual todas las ventanas que atienden al ratón.
+fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let x = i32::from(lparam.0 as i16);
+    let y = i32::from((lparam.0 >> 16) as i16);
+    Some(match message {
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: Estructura local.
+            unsafe {
+                let _ = TrackMouseEvent(&mut track);
+            }
+            push(Event::Pointer(hwnd, x, y))
+        }
+        WM_MOUSELEAVE => push(Event::PointerLeft(hwnd)),
+        WM_LBUTTONUP => push(Event::Click(hwnd, Button::Left, x, y)),
+        WM_MBUTTONUP => push(Event::Click(hwnd, Button::Middle, x, y)),
+        WM_RBUTTONUP => push(Event::Click(hwnd, Button::Right, x, y)),
+        WM_MOUSEWHEEL => push(Event::Wheel(hwnd, i32::from((wparam.0 >> 16) as i16))),
+        _ => return None,
+    })
+}

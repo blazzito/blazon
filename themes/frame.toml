@@ -1,0 +1,40 @@
+# Un marco continuo alrededor de la pantalla, con la barra en un lado.
+# Con varios monitores, la barra queda por fuera y no en la unión.
+corners = 18
+
+[[bar]]
+edge = "outer"
+mode = "docked"
+size = 50
+opacity = 1.0
+blur = false
+
+[[bar]]
+edge = "top"
+mode = "docked"
+size = 8
+opacity = 1.0
+blur = false
+start = []
+center = []
+end = []
+
+[[bar]]
+edge = "inner"
+mode = "docked"
+size = 8
+opacity = 1.0
+blur = false
+start = []
+center = []
+end = []
+
+[[bar]]
+edge = "bottom"
+mode = "docked"
+size = 8
+opacity = 1.0
+blur = false
+start = []
+center = []
+end = []

@@ -1,0 +1,8 @@
+# La disposición de siempre: pegada abajo y aplicaciones a la izquierda.
+[[bar]]
+mode = "docked"
+size = 44
+opacity = 0.85
+start = ["launcher", "workspaces", "tasks"]
+center = []
+end = ["tray", "network", "volume", "clock", "session"]

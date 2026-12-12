@@ -1,0 +1,3 @@
+# Una barra separada del borde, con todo a la vista.
+[[bar]]
+mode = "floating"

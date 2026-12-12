@@ -1,0 +1,6 @@
+# Una sola pieza centrada, del tamaño justo.
+[[bar]]
+mode = "island"
+size = 50
+radius = 18
+opacity = 0.75

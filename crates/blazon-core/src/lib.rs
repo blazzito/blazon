@@ -1,0 +1,172 @@
+//! Lógica de Blazon que no depende de Windows.
+
+pub mod calc;
+pub mod color;
+pub mod input;
+pub mod layout;
+pub mod search;
+
+/// Rectángulo en píxeles físicos, con origen en el monitor principal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub const fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub const fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub const fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    /// Si este rectángulo tapa por completo a `other`.
+    pub const fn covers(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
+    pub const fn inset_vertical(self, by: i32) -> Self {
+        Self {
+            top: self.top + by,
+            bottom: self.bottom - by,
+            ..self
+        }
+    }
+
+    pub const fn inset(self, by: i32) -> Self {
+        Self {
+            left: self.left + by,
+            top: self.top + by,
+            right: self.right - by,
+            bottom: self.bottom - by,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+impl Edge {
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    /// El lado de `monitor` que da al exterior del conjunto: el derecho si solo
+    /// tiene vecinos a la izquierda, y si no, el izquierdo.
+    pub fn outer(monitor: Rect, all: &[Rect]) -> Self {
+        let beside = |other: &&Rect| other.top < monitor.bottom && other.bottom > monitor.top;
+        let mut neighbors = all.iter().filter(beside);
+        let on_left = neighbors.clone().any(|other| other.right <= monitor.left);
+        let on_right = neighbors.any(|other| other.left >= monitor.right);
+        if on_left && !on_right {
+            Self::Right
+        } else {
+            Self::Left
+        }
+    }
+
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Top => Self::Bottom,
+            Self::Right => Self::Left,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    /// Franja de `thickness` píxeles pegada a este borde, dentro de `area`.
+    pub const fn strip(self, area: Rect, thickness: i32) -> Rect {
+        let mut strip = area;
+        match self {
+            Self::Left => strip.right = area.left + thickness,
+            Self::Top => strip.bottom = area.top + thickness,
+            Self::Right => strip.left = area.right - thickness,
+            Self::Bottom => strip.top = area.bottom - thickness,
+        }
+        strip
+    }
+}
+
+/// Convierte píxeles lógicos a físicos.
+pub fn scale(logical: i32, dpi: u32) -> i32 {
+    (f64::from(logical) * f64::from(dpi) / 96.0).round() as i32
+}
+
+/// Milisegundos que faltan para que cambie el minuto. El margen evita
+/// despertar justo antes del cambio y tener que hacerlo dos veces.
+pub fn until_next_minute(second: u16, millisecond: u16) -> u32 {
+    const MARGIN: u32 = 20;
+    let elapsed = u32::from(second) * 1000 + u32::from(millisecond);
+    60_000u32.saturating_sub(elapsed) + MARGIN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND_MONITOR: Rect = Rect {
+        left: 3440,
+        top: 0,
+        right: 6880,
+        bottom: 1440,
+    };
+
+    #[test]
+    fn strips_hug_their_edge() {
+        let top = Edge::Top.strip(SECOND_MONITOR, 40);
+        assert_eq!((top.left, top.top), (3440, 0));
+        assert_eq!((top.width(), top.height()), (3440, 40));
+        let bottom = Edge::Bottom.strip(SECOND_MONITOR, 40);
+        assert_eq!((bottom.top, bottom.bottom), (1400, 1440));
+        let left = Edge::Left.strip(SECOND_MONITOR, 40);
+        assert_eq!((left.left, left.right), (3440, 3480));
+        let right = Edge::Right.strip(SECOND_MONITOR, 40);
+        assert_eq!((right.left, right.right), (6840, 6880));
+    }
+
+    #[test]
+    fn outer_edges_avoid_the_seam() {
+        let at = |left, top| Rect {
+            left,
+            top,
+            right: left + 100,
+            bottom: top + 100,
+        };
+        let row = [at(0, 0), at(100, 20), at(-100, 0)];
+        assert_eq!(Edge::outer(row[0], &row[..2]), Edge::Left);
+        assert_eq!(Edge::outer(row[1], &row[..2]), Edge::Right);
+        assert_eq!(Edge::outer(row[2], &row), Edge::Left);
+        // Sin vecinos a los lados no hay unión que evitar.
+        let column = [at(0, 0), at(0, 100)];
+        assert_eq!(Edge::outer(column[1], &column), Edge::Left);
+        assert_eq!(Edge::outer(column[0], &column[..1]), Edge::Left);
+    }
+
+    #[test]
+    fn scales_with_dpi() {
+        assert_eq!(scale(40, 96), 40);
+        assert_eq!(scale(40, 144), 60);
+    }
+
+    #[test]
+    fn wakes_just_after_the_minute() {
+        assert_eq!(until_next_minute(0, 0), 60_020);
+        assert_eq!(until_next_minute(59, 999), 21);
+    }
+}
