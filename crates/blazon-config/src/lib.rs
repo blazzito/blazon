@@ -1,7 +1,8 @@
-//! Configuración de Blazon: `config.toml` (la edita el usuario) y `pins.toml`
-//! (la escribe Blazon al fijar aplicaciones).
+//! Configuración de Blazon: `config.toml`, que edita el usuario, y `pins.toml` y
+//! `widgets.toml`, que escribe Blazon.
 
 mod shortcut;
+mod widgets;
 
 use std::{
     collections::BTreeMap,
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 pub use shortcut::Shortcut;
+pub use widgets::{Widget, WidgetKind, clamp_zoom, load_widgets, save_widgets};
 
 pub const CONFIG_FILE: &str = "config.toml";
 const PINS_FILE: &str = "pins.toml";
@@ -37,6 +39,8 @@ const THEMES: [(&str, &str); 6] = [
 pub struct Config {
     pub theme: String,
     pub hide_windows_taskbar: bool,
+    /// Lado de la barra principal, si no es el que dice el tema.
+    pub position: Position,
     /// Radio de las esquinas redondeadas del área de trabajo.
     pub corners: i32,
     pub colors: Colors,
@@ -44,6 +48,7 @@ pub struct Config {
     pub clock: Clock,
     pub launcher: Launcher,
     pub volume: Volume,
+    pub widgets: WidgetStyle,
     #[serde(rename = "bar")]
     pub bars: Vec<Bar>,
 }
@@ -121,6 +126,15 @@ pub struct Volume {
     pub keys: bool,
 }
 
+/// Aspecto de los widgets; cuáles hay y dónde está en `widgets.toml`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WidgetStyle {
+    pub radius: i32,
+    pub opacity: f32,
+    pub blur: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Bar {
@@ -167,6 +181,29 @@ pub enum EdgeName {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(
+    from = "PositionName",
+    expecting = "se esperaba \"auto\" o un lado, como \"top\""
+)]
+pub enum Position {
+    /// Donde diga el tema.
+    Auto,
+    Edge(EdgeName),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PositionName {
+    Auto,
+    Left,
+    Top,
+    Right,
+    Bottom,
+    Outer,
+    Inner,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Docked,
@@ -209,12 +246,14 @@ impl Default for Config {
         Self {
             theme: DEFAULT_THEME.into(),
             hide_windows_taskbar: true,
+            position: Position::Auto,
             corners: 0,
             colors: Colors::default(),
             style: Style::default(),
             clock: Clock::default(),
             launcher: Launcher::default(),
             volume: Volume::default(),
+            widgets: WidgetStyle::default(),
             bars: vec![Bar::default()],
         }
     }
@@ -301,6 +340,30 @@ impl Default for Volume {
     }
 }
 
+impl Default for WidgetStyle {
+    fn default() -> Self {
+        Self {
+            radius: 14,
+            opacity: 0.6,
+            blur: true,
+        }
+    }
+}
+
+impl From<PositionName> for Position {
+    fn from(name: PositionName) -> Self {
+        Self::Edge(match name {
+            PositionName::Auto => return Self::Auto,
+            PositionName::Left => EdgeName::Left,
+            PositionName::Top => EdgeName::Top,
+            PositionName::Right => EdgeName::Right,
+            PositionName::Bottom => EdgeName::Bottom,
+            PositionName::Outer => EdgeName::Outer,
+            PositionName::Inner => EdgeName::Inner,
+        })
+    }
+}
+
 impl Default for Bar {
     fn default() -> Self {
         Self {
@@ -341,6 +404,13 @@ impl EdgeName {
     }
 }
 
+impl Bar {
+    /// Solo adorna, como los lados finos de un marco.
+    pub const fn is_empty(&self) -> bool {
+        self.start.is_empty() && self.center.is_empty() && self.end.is_empty()
+    }
+}
+
 impl Monitors {
     /// `index` cuenta desde cero.
     pub const fn includes(self, index: usize, primary: bool) -> bool {
@@ -353,6 +423,33 @@ impl Monitors {
 }
 
 impl Config {
+    /// Lado de cada barra en un monitor, en el orden de `bars`. `on_screen`
+    /// dice cuáles se ven en él.
+    ///
+    /// Al mover la principal, la que hubiera en su nuevo sitio ocupa el que
+    /// deja: así un marco sigue cerrado.
+    pub fn edges(&self, outer: Edge, on_screen: impl Fn(&Bar) -> bool) -> Vec<Edge> {
+        let edges: Vec<Edge> = self
+            .bars
+            .iter()
+            .map(|bar| bar.edge.resolve(outer))
+            .collect();
+        let main = self
+            .bars
+            .iter()
+            .position(|bar| on_screen(bar) && !bar.is_empty());
+        let (Position::Edge(wanted), Some(main)) = (self.position, main) else {
+            return edges;
+        };
+        let (from, to) = (edges[main], wanted.resolve(outer));
+        let moved = edges.iter().map(|&edge| match edge {
+            edge if edge == from => to,
+            edge if edge == to => from,
+            edge => edge,
+        });
+        moved.collect()
+    }
+
     /// Une el archivo del usuario con el tema que elige. Si el archivo no
     /// existe, lo crea con los valores iniciales.
     pub fn load(folder: &Path) -> Result<Self, String> {
@@ -410,6 +507,13 @@ impl Config {
         if !(1..=20).contains(&self.volume.step) {
             return Err("volume: step debe estar entre 1 y 20".into());
         }
+        let widgets = &self.widgets;
+        if !(0..=40).contains(&widgets.radius) {
+            return Err("widgets: radius debe estar entre 0 y 40".into());
+        }
+        if !(0.0..=1.0).contains(&widgets.opacity) {
+            return Err("widgets: opacity debe estar entre 0.0 y 1.0".into());
+        }
         for (index, bar) in self.bars.iter().enumerate() {
             let check = |name: &str, valid: bool, range: &str| {
                 if valid {
@@ -418,11 +522,7 @@ impl Config {
                     Err(format!("barra {}: {name} debe estar {range}", index + 1))
                 }
             };
-            if [&bar.start, &bar.center, &bar.end]
-                .iter()
-                .all(|group| group.is_empty())
-            {
-                // Adorno sin módulos, como los lados de un marco.
+            if bar.is_empty() {
                 check("size", (1..=160).contains(&bar.size), "entre 1 y 160")?;
             } else {
                 check("size", (24..=160).contains(&bar.size), "entre 24 y 160")?;
@@ -508,21 +608,29 @@ pub fn themes(folder: &Path) -> Vec<String> {
 pub fn choose_theme(folder: &Path, name: &str) -> io::Result<()> {
     let file = folder.join(CONFIG_FILE);
     let text = fs::read_to_string(&file)?;
-    write_whole(&file, &with_theme(&text, name))
+    write_whole(&file, &with_value(&text, "theme", name))
 }
 
-fn with_theme(text: &str, name: &str) -> String {
-    let line = format!("theme = {}", Value::String(name.to_owned()));
+/// Mueve la barra principal: `name` es un lado o "auto".
+pub fn choose_position(folder: &Path, name: &str) -> io::Result<()> {
+    let file = folder.join(CONFIG_FILE);
+    let text = fs::read_to_string(&file)?;
+    write_whole(&file, &with_value(&text, "position", name))
+}
+
+/// Cambia una clave de las que van antes de las secciones.
+fn with_value(text: &str, name: &str, value: &str) -> String {
+    let line = format!("{name} = {}", Value::String(value.to_owned()));
     let mut found = false;
     let mut in_section = false;
     let mut lines: Vec<String> = text
         .lines()
         .map(|old| {
             in_section |= old.trim_start().starts_with('[');
-            let is_theme = old
+            let is_it = old
                 .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "theme");
-            if is_theme && !in_section && !found {
+                .is_some_and(|(key, _)| key.trim() == name);
+            if is_it && !in_section && !found {
                 found = true;
                 line.clone()
             } else {
@@ -643,13 +751,13 @@ mod tests {
 
     #[test]
     fn choosing_a_theme_keeps_the_rest_of_the_file() {
-        let changed = with_theme(DEFAULT, "dock");
+        let changed = with_value(DEFAULT, "theme", "dock");
         assert_eq!(
             changed,
             DEFAULT.replace("theme = \"floating\"", "theme = \"dock\"")
         );
         assert_eq!(
-            with_theme("[clock]\n", "dock"),
+            with_value("[clock]\n", "theme", "dock"),
             "theme = \"dock\"\n[clock]\n"
         );
     }
@@ -687,6 +795,23 @@ mod tests {
         let error = load("launcher-key", "[launcher]\nshortcut = \"ctrl+zz\"").unwrap_err();
         assert!(error.contains("zz") && error.contains("línea 2"), "{error}");
         assert!(load("launcher-rows", "[launcher]\nrows = 0").is_err());
+    }
+
+    #[test]
+    fn moving_the_bar_keeps_the_frame_closed() {
+        let edges = |position: &str| {
+            let folder = Folder::new(
+                &format!("position-{position}"),
+                &format!("theme = \"frame\"\nposition = \"{position}\""),
+            );
+            let config = Config::load(&folder.0).unwrap();
+            config.edges(Edge::Left, |_| true)
+        };
+        use Edge::{Bottom, Left, Right, Top};
+        assert_eq!(edges("auto"), [Left, Top, Right, Bottom]);
+        assert_eq!(edges("top"), [Top, Left, Right, Bottom]);
+        assert_eq!(edges("right"), [Right, Top, Left, Bottom]);
+        assert_eq!(edges("bottom"), [Bottom, Top, Right, Left]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ windows = { workspace = true, features = [
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",
+    "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",

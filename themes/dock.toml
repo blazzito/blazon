@@ -1,4 +1,5 @@
-# Barra fina arriba para el sistema y un dock abajo para las aplicaciones.
+# Barra fina arriba para el sistema y un dock abajo para las aplicaciones, que
+# sale al llevar el puntero al borde.
 [[bar]]
 edge = "top"
 mode = "docked"
@@ -11,6 +12,7 @@ end = ["tray", "network", "volume", "session"]
 [[bar]]
 edge = "bottom"
 mode = "island"
+visibility = "autohide"
 size = 60
 radius = 20
 opacity = 0.6

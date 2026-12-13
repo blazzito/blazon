@@ -1,22 +1,34 @@
-//! Consultas lentas de un panel, en un hilo que vive lo que el panel.
+//! Consultas lentas de paneles y widgets, en un hilo que vive lo que ellos.
 
 use std::{
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
+    time::Duration,
 };
 
 use blazon_win::{
-    media::{self, Media},
+    media::{Media, Player},
     wireless::{self, Wireless},
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 use crate::events::{self, Source};
 
+/// Algunos reproductores avisan varias veces por segundo sin que cambie nada.
+const MEDIA_SETTLE: Duration = Duration::from_millis(400);
+
 pub enum Request {
+    /// Después de la primera, llegan solas cuando algo cambia.
     Media,
+    /// Aviso del reproductor. Solo se responde si de verdad hay algo nuevo.
+    MediaChanged,
     Wireless,
     Do(Box<dyn FnOnce() + Send>),
+    Stop,
 }
 
 pub enum Reply {
@@ -32,23 +44,48 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn new() -> Self {
+    /// `source` avisa de que hay respuestas.
+    pub fn new(source: Source) -> Self {
         let (requests, pending) = channel();
         let (answers, replies) = channel();
-        let signal = events::signal(Source::Panel);
-        // Termina cuando se suelta `requests`.
+        let again = requests.clone();
+        let signal = events::signal(source);
         thread::spawn(move || {
             // SAFETY: COM se inicia y se cierra en este hilo.
             let started = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let mut player: Option<Player> = None;
             let mut last: Option<Media> = None;
+            // Los avisos llegan en ráfagas: basta con una lectura pendiente.
+            let queued = Arc::new(AtomicBool::new(false));
             for request in pending {
                 let reply = match request {
+                    Request::Stop => break,
                     Request::Do(work) => {
                         work();
                         continue;
                     }
+                    Request::MediaChanged => {
+                        thread::sleep(MEDIA_SETTLE);
+                        queued.store(false, Ordering::Release);
+                        let now = player.as_mut().and_then(Player::read);
+                        if now == last {
+                            continue;
+                        }
+                        last.clone_from(&now);
+                        Reply::Media(now)
+                    }
                     Request::Media => {
-                        last = media::read(last.as_ref());
+                        queued.store(false, Ordering::Release);
+                        if player.is_none() {
+                            let (again, queued) = (again.clone(), Arc::clone(&queued));
+                            player = Player::follow(move || {
+                                if !queued.swap(true, Ordering::AcqRel) {
+                                    let _ = again.send(Request::MediaChanged);
+                                }
+                            })
+                            .ok();
+                        }
+                        last = player.as_mut().and_then(Player::read);
                         Reply::Media(last.clone())
                     }
                     Request::Wireless => Reply::Wireless(wireless::read()),
@@ -58,7 +95,7 @@ impl Worker {
                 }
                 signal.send();
             }
-            drop(last);
+            drop(player);
             if started {
                 // SAFETY: Cierra lo iniciado arriba.
                 unsafe { CoUninitialize() };
@@ -90,5 +127,11 @@ impl Worker {
         let replies: Vec<Reply> = self.replies.try_iter().collect();
         self.waiting = self.waiting.saturating_sub(replies.len());
         replies
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.requests.send(Request::Stop);
     }
 }

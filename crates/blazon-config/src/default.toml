@@ -7,6 +7,10 @@ theme = "floating"
 
 # Lo que escribas aquí abajo manda sobre el tema. Quita el # para usarlo.
 
+# Lado de la barra: "top", "bottom", "left", "right" o "auto" (el del tema).
+# También se cambia con el clic derecho sobre ella.
+# position = "auto"
+
 # Oculta la barra de Windows mientras Blazon está abierto.
 # hide_windows_taskbar = true
 
@@ -52,6 +56,13 @@ tint = 0.7
 # Atender las teclas de volumen en lugar de Windows. Solo puede hacerlo un
 # programa a la vez.
 # keys = false
+
+# [widgets]
+# Aspecto de los widgets del escritorio. Se añaden y se colocan con el clic
+# derecho sobre la barra.
+# radius = 14
+# opacity = 0.6
+# blur = true
 
 # [style]
 # font = "Segoe UI Variable Text"

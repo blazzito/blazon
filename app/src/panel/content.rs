@@ -2,6 +2,7 @@
 
 use std::array;
 
+use blazon_config::WidgetKind;
 use blazon_core::calendar::Date;
 use blazon_win::{
     media::{Media, MediaCommand},
@@ -23,6 +24,8 @@ pub enum Kind {
     Connections,
     Calendar,
     Tray,
+    /// Añadir y mover widgets; lo demás se hace sobre ellos.
+    Widgets,
 }
 
 /// Datos de un panel abierto. Cada uno usa solo los suyos.
@@ -74,6 +77,19 @@ pub enum Row {
     Month(Box<Month>),
     Tray(Vec<TrayIcon>),
     Note(&'static str),
+    Clock {
+        time: String,
+        date: String,
+    },
+    /// Texto de una nota.
+    Memo {
+        text: String,
+        /// Píxeles lógicos.
+        height: i32,
+        /// En unidades UTF-16, mientras se escribe.
+        caret: Option<u32>,
+        selected: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +130,9 @@ pub enum Command {
     Month(i32),
     Open(&'static str),
     Notifications,
+    AddWidget(WidgetKind),
+    /// Cierra el panel.
+    Done,
 }
 
 pub fn cards(kind: Kind, data: &Data) -> Vec<Card> {
@@ -122,10 +141,11 @@ pub fn cards(kind: Kind, data: &Data) -> Vec<Card> {
         Kind::Connections => connections(data),
         Kind::Calendar => calendar(data),
         Kind::Tray => tray(data),
+        Kind::Widgets => widgets(),
     }
 }
 
-fn card(title: &'static str, turn: f32, rows: Vec<Row>) -> Card {
+pub fn card(title: &'static str, turn: f32, rows: Vec<Row>) -> Card {
     Card {
         title,
         turn,
@@ -134,10 +154,52 @@ fn card(title: &'static str, turn: f32, rows: Vec<Row>) -> Card {
     }
 }
 
+pub fn media(playing: Option<&Media>) -> Card {
+    let row = playing.map_or(Row::Note("No se está reproduciendo nada"), |media| {
+        Row::Media(media.clone())
+    });
+    card("Reproduciendo", 0.85, vec![row])
+}
+
+fn widgets() -> Vec<Card> {
+    let kinds = [
+        (WidgetKind::Clock, '\u{E823}', "Reloj"),
+        (WidgetKind::Media, '\u{E8D6}', "Multimedia"),
+        (WidgetKind::Note, '\u{E70B}', "Nota"),
+        (WidgetKind::Calendar, '\u{E787}', "Calendario"),
+        (WidgetKind::System, '\u{E9D9}', "Sistema"),
+    ];
+    let add = kinds.map(|(kind, symbol, name)| Row::Choice {
+        symbol,
+        name: name.into(),
+        detail: "Añadir",
+        active: false,
+        command: Some(Command::AddWidget(kind)),
+    });
+    vec![
+        card("Widgets", 0.0, add.into()),
+        card(
+            "",
+            0.0,
+            vec![
+                Row::Note("Arrástralos para moverlos"),
+                Row::Note("La rueda cambia su tamaño"),
+                Row::Choice {
+                    symbol: '\u{E73E}',
+                    name: "Listo".into(),
+                    detail: "",
+                    active: true,
+                    command: Some(Command::Done),
+                },
+            ],
+        ),
+    ]
+}
+
 fn sound(data: &Data) -> Vec<Card> {
     let mut cards = Vec::new();
-    if let Some(media) = &data.media {
-        cards.push(card("Reproduciendo", 0.85, vec![Row::Media(media.clone())]));
+    if data.media.is_some() {
+        cards.push(media(data.media.as_ref()));
     }
     let mut main = match data.level {
         Some(level) => vec![Row::Slider {
@@ -263,9 +325,10 @@ fn devices(bluetooth: &Bluetooth) -> Vec<Row> {
     rows
 }
 
-fn calendar(data: &Data) -> Vec<Card> {
+/// `away` son los meses que se aleja del actual.
+pub fn month(away: i32) -> Card {
     let today = clock::today();
-    let shown = today.month_away(data.month);
+    let shown = today.month_away(away);
     let days = shown.grid(clock::first_weekday());
     let month = Month {
         title: clock::format_date("MMMM yyyy", shown),
@@ -277,36 +340,43 @@ fn calendar(data: &Data) -> Vec<Card> {
         month: shown.month,
         today,
     };
-    let usage = data.usage;
+    card("", 0.0, vec![Row::Month(Box::new(month))])
+}
+
+pub fn system(usage: Usage) -> Card {
     let gigabytes = |bytes: u64| format!("{:.1}", bytes as f64 / f64::from(1 << 30));
     let part = |used: u64, total: u64| (used * 100 / total.max(1)) as u32;
+    card(
+        "Sistema",
+        0.4,
+        vec![
+            Row::Meter {
+                name: "Procesador",
+                detail: format!("{} %", usage.cpu),
+                percent: usage.cpu,
+            },
+            Row::Meter {
+                name: "Memoria",
+                detail: format!(
+                    "{} de {} GB",
+                    gigabytes(usage.memory_used),
+                    gigabytes(usage.memory_total)
+                ),
+                percent: part(usage.memory_used, usage.memory_total),
+            },
+            Row::Meter {
+                name: "Disco C:",
+                detail: format!("{} de {} GB", usage.disk_used >> 30, usage.disk_total >> 30),
+                percent: part(usage.disk_used, usage.disk_total),
+            },
+        ],
+    )
+}
+
+fn calendar(data: &Data) -> Vec<Card> {
     vec![
-        card("", 0.0, vec![Row::Month(Box::new(month))]),
-        card(
-            "Sistema",
-            0.4,
-            vec![
-                Row::Meter {
-                    name: "Procesador",
-                    detail: format!("{} %", usage.cpu),
-                    percent: usage.cpu,
-                },
-                Row::Meter {
-                    name: "Memoria",
-                    detail: format!(
-                        "{} de {} GB",
-                        gigabytes(usage.memory_used),
-                        gigabytes(usage.memory_total)
-                    ),
-                    percent: part(usage.memory_used, usage.memory_total),
-                },
-                Row::Meter {
-                    name: "Disco C:",
-                    detail: format!("{} de {} GB", usage.disk_used >> 30, usage.disk_total >> 30),
-                    percent: part(usage.disk_used, usage.disk_total),
-                },
-            ],
-        ),
+        month(data.month),
+        system(data.usage),
         card(
             "",
             0.0,

@@ -22,7 +22,7 @@ use crate::{
     panel::Anchor,
     render::{Canvas, Font, Gpu, Painter},
     state::{Mark, Scope, State},
-    window::Window,
+    window::{self, Window},
 };
 
 // Medidas en píxeles lógicos.
@@ -241,6 +241,26 @@ impl Bar {
             },
             monitor: self.monitor,
         })
+    }
+
+    /// Junto al puntero, para lo que no abre un elemento.
+    pub fn anchor_at_pointer(&self) -> Anchor {
+        let (x, y) = window::cursor();
+        let (left, top) = (
+            x.clamp(self.rect.left, self.rect.right - 1),
+            y.clamp(self.rect.top, self.rect.bottom - 1),
+        );
+        Anchor {
+            edge: self.edge(),
+            bar: self.rect,
+            item: Rect {
+                left,
+                top,
+                right: left + 1,
+                bottom: top + 1,
+            },
+            monitor: self.monitor,
+        }
     }
 
     /// Acción del elemento bajo el puntero.

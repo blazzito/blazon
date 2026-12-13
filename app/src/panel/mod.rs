@@ -1,9 +1,8 @@
 //! Paneles que abren los módulos de la barra: sonido, conexiones, calendario y
 //! bandeja. Como el launcher, solo existen mientras están abiertos.
 
-mod content;
-mod view;
-mod worker;
+pub mod content;
+pub mod view;
 
 use anyhow::Result;
 use blazon_config::Launcher as Style;
@@ -32,16 +31,16 @@ use windows::{
 
 pub use content::{Command, Kind, Target};
 use content::{Data, cards};
-use view::{HitAction, Layout};
-use worker::{Reply, Request, Worker};
+use view::{Frame, HitAction, Layout};
 
 use crate::{
     PANEL_CLASS,
     blur::{Backdrop, Blur},
-    events::{self, Key},
+    events::{self, Key, Source},
     render::{Canvas, Gpu},
     state::State,
     window::Window,
+    worker::{Reply, Request, Worker},
 };
 
 /// Separación de la barra y de los bordes del monitor, en píxeles lógicos.
@@ -117,27 +116,30 @@ impl Panel {
             anchor,
             previous,
             data: Data::default(),
-            layout: Layout::new(Vec::new(), 0, anchor.monitor.dpi),
+            layout: Layout::new(Vec::new(), 0, anchor.monitor.dpi, Frame::default()),
             rect: Rect::default(),
             scroll: 0,
             hover: None,
             dragging: None,
             mixer: Mixer::default(),
             meter: Meter::default(),
-            worker: matches!(kind, Kind::Sound | Kind::Connections).then(Worker::new),
+            worker: matches!(kind, Kind::Sound | Kind::Connections)
+                .then(|| Worker::new(Source::Panel)),
             ticks: 0,
         };
-        if kind == Kind::Connections
-            && let Some(worker) = &mut panel.worker
-        {
+        match &mut panel.worker {
             // Primero lo que Windows ya sabe; lo que encuentre llega después.
-            worker.run(wireless::scan, Request::Wireless);
+            Some(worker) if kind == Kind::Connections => {
+                worker.run(wireless::scan, Request::Wireless);
+            }
+            Some(worker) => worker.refresh(Request::Media),
+            None => {}
         }
         panel.tick();
         panel.draw(gpu, state)?;
         gpu.present()?;
         panel.window.focus();
-        if kind != Kind::Tray {
+        if !matches!(kind, Kind::Tray | Kind::Widgets) {
             events::schedule_tick(panel.hwnd(), REFRESH_MS);
         }
         Ok(panel)
@@ -145,6 +147,10 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.window.hwnd()
+    }
+
+    pub const fn monitor(&self) -> Monitor {
+        self.anchor.monitor
     }
 
     pub const fn kind(&self) -> Kind {
@@ -169,9 +175,6 @@ impl Panel {
                 if self.dragging.is_none() {
                     self.read_mixer();
                 }
-                if let Some(worker) = &mut self.worker {
-                    worker.refresh(Request::Media);
-                }
             }
             Kind::Connections => {
                 if let Some(worker) = &mut self.worker
@@ -181,7 +184,7 @@ impl Panel {
                 }
             }
             Kind::Calendar => self.data.usage = self.meter.read(),
-            Kind::Tray => {}
+            Kind::Tray | Kind::Widgets => {}
         }
         self.ticks += 1;
     }
@@ -249,7 +252,9 @@ impl Panel {
             Command::Level(Target::Master, _)
             | Command::Mute(Target::Master)
             | Command::Open(_)
-            | Command::Notifications => {}
+            | Command::Notifications
+            | Command::AddWidget(_)
+            | Command::Done => {}
         }
     }
 
@@ -334,7 +339,7 @@ impl Panel {
         match self.hover.map(|index| &self.layout.hits[index].action) {
             Some(HitAction::Run(command)) => Outcome::Run(command.clone()),
             Some(HitAction::Tray(icon)) => Outcome::Tray(icon.clone()),
-            Some(HitAction::Slide { .. }) | None => Outcome::Stay,
+            Some(HitAction::Slide { .. } | HitAction::Write) | None => Outcome::Stay,
         }
     }
 
@@ -390,7 +395,7 @@ impl Panel {
         }
         let width = self.px(view::width(self.kind));
         let cards = cards(self.kind, &self.data);
-        self.layout = Layout::new(cards, width, self.anchor.monitor.dpi);
+        self.layout = Layout::new(cards, width, self.anchor.monitor.dpi, Frame::default());
         self.hover = self.hover.filter(|&index| index < self.layout.hits.len());
         self.place(gpu, width)?;
         let hidden = self.layout.height - self.rect.height();

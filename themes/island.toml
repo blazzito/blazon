@@ -1,6 +1,8 @@
-# Una sola pieza centrada, del tamaño justo.
+# Una sola pieza centrada, del tamaño justo, que sale al llevar el puntero al
+# borde.
 [[bar]]
 mode = "island"
+visibility = "autohide"
 size = 50
 radius = 18
 opacity = 0.75

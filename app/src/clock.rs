@@ -5,8 +5,8 @@ use windows::{
     Win32::{
         Foundation::SYSTEMTIME,
         Globalization::{
-            ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx,
-            LOCALE_IFIRSTDAYOFWEEK, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+            DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx,
+            GetTimeFormatEx, LOCALE_IFIRSTDAYOFWEEK, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
         },
         System::SystemInformation::GetLocalTime,
     },
@@ -61,6 +61,23 @@ pub fn format_date(format: &str, date: Date) -> String {
             ENUM_DATE_FORMATS_FLAGS(0),
             Some(&date),
             &HSTRING::from(format),
+            Some(&mut buffer),
+            PCWSTR::null(),
+        )
+    };
+    text(&buffer, length)
+}
+
+/// Fecha completa de hoy, como la escribe Windows.
+pub fn long_date() -> String {
+    let mut buffer = [0u16; 128];
+    // SAFETY: Igual que en `format_time`.
+    let length = unsafe {
+        GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_LONGDATE,
+            None,
+            PCWSTR::null(),
             Some(&mut buffer),
             PCWSTR::null(),
         )

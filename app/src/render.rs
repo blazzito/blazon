@@ -39,10 +39,11 @@ use windows::{
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+                DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
+                IDWriteTextFormat, IDWriteTextLayout,
             },
             Dxgi::{
                 Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM},
@@ -50,7 +51,7 @@ use windows::{
             },
         },
     },
-    core::{HSTRING, Interface, PCWSTR, w},
+    core::{BOOL, HSTRING, Interface, PCWSTR, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -72,6 +73,10 @@ pub enum Font {
     Heading,
     /// Porcentaje de un control.
     Number,
+    /// Hora de un widget.
+    Time,
+    /// Texto de varias líneas, que empieza arriba.
+    Note,
 }
 
 impl Font {
@@ -86,6 +91,8 @@ impl Font {
             Self::Hint | Self::Heading => 12.0,
             Self::Number => 15.0,
             Self::Huge => 30.0,
+            Self::Time => 56.0,
+            Self::Note => 14.0,
         }
     }
 
@@ -266,6 +273,78 @@ impl Gpu {
         }
     }
 
+    /// Texto de varias líneas que se ajusta a `width`, en píxeles físicos.
+    fn paragraph(
+        &self,
+        text: &str,
+        font: Font,
+        scale: f32,
+        width: i32,
+    ) -> Result<IDWriteTextLayout> {
+        const UNLIMITED: f32 = 100_000.0;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let format = self.format(font, scale)?;
+        // SAFETY: Solo recibe valores que viven durante la llamada.
+        Ok(unsafe {
+            self.write
+                .CreateTextLayout(&text, &format, width as f32, UNLIMITED)?
+        })
+    }
+
+    pub fn paragraph_height(&self, text: &str, font: Font, scale: f32, width: i32) -> f32 {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` es local.
+        let measured = self
+            .paragraph(text, font, scale, width)
+            .and_then(|layout| Ok(unsafe { layout.GetMetrics(&mut metrics) }?));
+        measured.map_or(0.0, |()| metrics.height)
+    }
+
+    /// Esquina y alto del cursor puesto ante la unidad UTF-16 `index`.
+    pub fn caret_at(
+        &self,
+        text: &str,
+        font: Font,
+        scale: f32,
+        width: i32,
+        index: u32,
+    ) -> (f32, f32, f32) {
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if let Ok(layout) = self.paragraph(text, font, scale, width) {
+            // SAFETY: Variables locales.
+            unsafe {
+                let _ = layout.HitTestTextPosition(index, false, &mut x, &mut y, &mut metrics);
+            }
+        }
+        (x, y, metrics.height)
+    }
+
+    /// Unidad UTF-16 más cercana a un punto del texto.
+    pub fn index_at(
+        &self,
+        text: &str,
+        font: Font,
+        scale: f32,
+        width: i32,
+        (x, y): (f32, f32),
+    ) -> u32 {
+        let (mut trailing, mut inside) = (BOOL::default(), BOOL::default());
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if let Ok(layout) = self.paragraph(text, font, scale, width) {
+            // SAFETY: Variables locales.
+            unsafe {
+                let _ = layout.HitTestPoint(x, y, &mut trailing, &mut inside, &mut metrics);
+            }
+        }
+        let after = if trailing.as_bool() {
+            metrics.length
+        } else {
+            0
+        };
+        metrics.textPosition + after
+    }
+
     fn format(&self, font: Font, scale: f32) -> Result<IDWriteTextFormat> {
         let key = (font, scale.to_bits());
         if let Some(format) = self.formats.borrow().get(&key) {
@@ -293,11 +372,13 @@ impl Gpu {
                     ..Default::default()
                 };
                 format.SetTrimming(&trimming, &sign)?;
-            } else {
+            } else if font != Font::Note {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if font != Font::Note {
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            }
             format
         };
         self.formats.borrow_mut().insert(key, format.clone());

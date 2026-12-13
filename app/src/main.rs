@@ -17,7 +17,9 @@ mod render;
 mod shell;
 mod state;
 mod theme;
+mod widgets;
 mod window;
+mod worker;
 
 use anyhow::{Result, bail};
 use windows::{
@@ -49,6 +51,7 @@ pub const BAR_CLASS: PCWSTR = w!("BlazonBar");
 pub const CORNER_CLASS: PCWSTR = w!("BlazonCorner");
 pub const LAUNCHER_CLASS: PCWSTR = w!("BlazonLauncher");
 pub const PANEL_CLASS: PCWSTR = w!("BlazonPanel");
+pub const WIDGET_CLASS: PCWSTR = w!("BlazonWidget");
 pub const INDICATOR_CLASS: PCWSTR = w!("BlazonIndicator");
 pub const CONTROLLER_CLASS: PCWSTR = w!("BlazonShell");
 
@@ -107,6 +110,7 @@ fn run_shell() -> Result<()> {
         register(instance, CORNER_CLASS, events::corner_proc)?;
         register(instance, LAUNCHER_CLASS, events::popup_proc)?;
         register(instance, PANEL_CLASS, events::popup_proc)?;
+        register(instance, WIDGET_CLASS, events::widget_proc)?;
         register(instance, INDICATOR_CLASS, events::popup_proc)?;
         register(instance, CONTROLLER_CLASS, events::controller_proc)?;
         // Invisible, pero de nivel superior: las ventanas que son solo de

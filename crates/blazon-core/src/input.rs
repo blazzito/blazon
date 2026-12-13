@@ -1,4 +1,4 @@
-//! Campo de texto de una línea.
+//! Campo de texto, de una línea o de varias.
 
 #[derive(Clone, Debug, Default)]
 pub struct TextInput {
@@ -6,9 +6,37 @@ pub struct TextInput {
     /// Posición del cursor en bytes, siempre entre dos caracteres.
     caret: usize,
     selected: bool,
+    multiline: bool,
 }
 
 impl TextInput {
+    /// De varias líneas, con el cursor al final.
+    pub fn lines(text: &str) -> Self {
+        let mut input = Self {
+            multiline: true,
+            ..Self::default()
+        };
+        input.insert(text);
+        input
+    }
+
+    /// `byte` debe estar entre dos caracteres.
+    pub fn place_caret(&mut self, byte: usize) {
+        self.selected = false;
+        self.caret = byte.min(self.text.len());
+    }
+
+    pub fn line_start(&mut self) {
+        self.selected = false;
+        self.caret = self.before_caret().rfind('\n').map_or(0, |end| end + 1);
+    }
+
+    pub fn line_end(&mut self) {
+        self.selected = false;
+        let rest = &self.text[self.caret..];
+        self.caret += rest.find('\n').unwrap_or(rest.len());
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -22,10 +50,13 @@ impl TextInput {
         self.selected
     }
 
-    /// Los saltos de línea y demás controles se quedan fuera.
+    /// Los controles se quedan fuera, y los saltos si es de una línea.
     pub fn insert(&mut self, text: &str) {
         self.drop_selected();
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let clean: String = text
+            .chars()
+            .filter(|&c| !c.is_control() || (c == '\n' && self.multiline))
+            .collect();
         self.text.insert_str(self.caret, &clean);
         self.caret += clean.len();
     }
@@ -90,7 +121,10 @@ impl TextInput {
     fn drop_selected(&mut self) -> bool {
         let selected = self.selected;
         if selected {
-            *self = Self::default();
+            *self = Self {
+                multiline: self.multiline,
+                ..Self::default()
+            };
         }
         selected
     }
@@ -122,6 +156,21 @@ mod tests {
         input.left();
         input.insert("_");
         assert_eq!(input.text(), "_ab");
+    }
+
+    #[test]
+    fn several_lines_keep_their_breaks() {
+        let mut input = TextInput::lines("uno\r\ndos\ntres");
+        assert_eq!(input.text(), "uno\ndos\ntres");
+        input.line_start();
+        assert_eq!(input.before_caret(), "uno\ndos\n");
+        input.left();
+        input.line_start();
+        input.line_end();
+        assert_eq!(input.before_caret(), "uno\ndos");
+        input.select_all();
+        input.insert("a\nb");
+        assert_eq!(input.text(), "a\nb");
     }
 
     #[test]

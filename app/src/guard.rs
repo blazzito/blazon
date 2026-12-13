@@ -5,7 +5,7 @@
 use std::{os::windows::process::CommandExt, process::Command};
 
 use anyhow::Result;
-use blazon_win::{appbar, taskbar};
+use blazon_win::{appbar, detached, taskbar};
 use windows::Win32::{
     Foundation::{CloseHandle, WAIT_TIMEOUT},
     System::Threading::{
@@ -22,10 +22,15 @@ const CHECK_MS: u32 = 10_000;
 const HUNG_CHECKS: u32 = 3;
 
 pub fn spawn() -> Result<()> {
-    Command::new(std::env::current_exe()?)
-        .args([FLAG, &std::process::id().to_string()])
-        .creation_flags(DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0)
-        .spawn()?;
+    let args = format!("{FLAG} {}", std::process::id());
+    if let Err(error) = detached::spawn_self(&args) {
+        // Sin Explorer a quien colgárselo, al menos como hijo.
+        log(&format!("guardián sin desligar: {error}"));
+        Command::new(std::env::current_exe()?)
+            .args(args.split(' '))
+            .creation_flags(DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0)
+            .spawn()?;
+    }
     Ok(())
 }
 

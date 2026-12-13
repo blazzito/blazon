@@ -37,6 +37,14 @@ impl Rect {
             && self.bottom >= other.bottom
     }
 
+    /// Si comparten algún punto.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+
     pub const fn inset_vertical(self, by: i32) -> Self {
         Self {
             top: self.top + by,
@@ -53,6 +61,43 @@ impl Rect {
             bottom: self.bottom - by,
         }
     }
+}
+
+/// Si entre todos tapan `area` por completo.
+pub fn is_covered_by(area: Rect, covers: &[Rect]) -> bool {
+    let Some((first, rest)) = covers.split_first() else {
+        return false;
+    };
+    if !first.intersects(area) {
+        return is_covered_by(area, rest);
+    }
+    // Lo que sobresale del primero, en cuatro franjas, deben taparlo los demás.
+    let (top, bottom) = (area.top.max(first.top), area.bottom.min(first.bottom));
+    let above = Rect {
+        bottom: top,
+        ..area
+    };
+    let below = Rect {
+        top: bottom,
+        ..area
+    };
+    let middle = Rect {
+        top,
+        bottom,
+        ..area
+    };
+    let left = Rect {
+        right: first.left,
+        ..middle
+    };
+    let right = Rect {
+        left: first.right,
+        ..middle
+    };
+    [above, below, left, right]
+        .into_iter()
+        .filter(|part| part.width() > 0 && part.height() > 0)
+        .all(|part| is_covered_by(part, rest))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +172,25 @@ mod tests {
         right: 6880,
         bottom: 1440,
     };
+
+    #[test]
+    fn several_windows_can_cover_together() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let area = rect(10, 10, 110, 110);
+        let halves = [rect(0, 0, 60, 200), rect(60, 5, 120, 110)];
+        assert!(is_covered_by(area, &halves));
+        assert!(!is_covered_by(area, &halves[..1]));
+        assert!(!is_covered_by(area, &[]));
+        let hole = [rect(0, 0, 60, 200), rect(60, 11, 120, 110)];
+        assert!(!is_covered_by(area, &hole));
+        let island = [rect(50, 50, 60, 60)];
+        assert!(!is_covered_by(area, &island));
+    }
 
     #[test]
     fn strips_hug_their_edge() {

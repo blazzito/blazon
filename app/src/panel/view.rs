@@ -14,9 +14,7 @@ use crate::{
 };
 
 // Medidas en píxeles lógicos.
-const PADDING: i32 = 10;
 const GAP: i32 = 8;
-const CARD_RADIUS: i32 = 8;
 const CARD_PADDING: i32 = 12;
 const HEADER: i32 = 34;
 const SWITCH: (i32, i32) = (36, 20);
@@ -43,6 +41,28 @@ const BLACK: Rgb = Rgb {
     b: 0.0,
 };
 
+/// Lo que rodea a las tarjetas, en píxeles lógicos.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub padding: i32,
+    /// De cada tarjeta.
+    pub radius: i32,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            padding: 10,
+            radius: 8,
+        }
+    }
+}
+
+/// Lo que un texto no puede ocupar a lo ancho.
+pub fn sides(dpi: u32, frame: Frame) -> i32 {
+    scale(frame.padding + CARD_PADDING, dpi) * 2
+}
+
 /// Zona que responde al ratón.
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -60,13 +80,16 @@ pub enum HitAction {
         percent: u32,
     },
     Tray(TrayIcon),
+    /// Texto de una nota.
+    Write,
 }
 
 pub const fn width(kind: Kind) -> i32 {
     match kind {
         Kind::Sound | Kind::Connections => 360,
         Kind::Calendar => 312,
-        Kind::Tray => TRAY_CELL * TRAY_COLUMNS + (PADDING + CARD_PADDING) * 2,
+        Kind::Tray => TRAY_CELL * TRAY_COLUMNS + (10 + CARD_PADDING) * 2,
+        Kind::Widgets => 280,
     }
 }
 
@@ -77,28 +100,31 @@ pub struct Layout {
     pub hits: Vec<Hit>,
     pub height: i32,
     dpi: u32,
+    frame: Frame,
 }
 
 impl Layout {
     /// `width` va en píxeles físicos.
-    pub fn new(cards: Vec<Card>, width: i32, dpi: u32) -> Self {
+    pub fn new(cards: Vec<Card>, width: i32, dpi: u32, frame: Frame) -> Self {
+        let padding = frame.padding;
         let px = |logical| scale(logical, dpi);
         let mut layout = Self {
             cards: Vec::new(),
             hits: Vec::new(),
             height: 0,
             dpi,
+            frame,
         };
-        let mut top = px(PADDING);
+        let mut top = px(padding);
         for card in cards {
             let start = top;
             top += px(if card.title.is_empty() { 8 } else { HEADER });
             let mut rows = Vec::new();
             for row in &card.rows {
                 let area = Rect {
-                    left: px(PADDING + CARD_PADDING),
+                    left: px(padding + CARD_PADDING),
                     top,
-                    right: width - px(PADDING + CARD_PADDING),
+                    right: width - px(padding + CARD_PADDING),
                     bottom: top + px(height(row)),
                 };
                 layout.add_hits(row, area);
@@ -107,9 +133,9 @@ impl Layout {
             }
             top += px(8);
             let area = Rect {
-                left: px(PADDING),
+                left: px(padding),
                 top: start,
-                right: width - px(PADDING),
+                right: width - px(padding),
                 bottom: top,
             };
             if let Some((_, command)) = &card.switch {
@@ -121,7 +147,7 @@ impl Layout {
             top += px(GAP);
             layout.cards.push((card, area, rows));
         }
-        layout.height = top - px(GAP) + px(PADDING);
+        layout.height = top - px(GAP) + px(padding);
         layout
     }
 
@@ -181,7 +207,14 @@ impl Layout {
                     });
                 }
             }
-            Row::Choice { command: None, .. } | Row::Meter { .. } | Row::Note(_) => {}
+            Row::Memo { .. } => self.hits.push(Hit {
+                area,
+                action: HitAction::Write,
+            }),
+            Row::Choice { command: None, .. }
+            | Row::Meter { .. }
+            | Row::Note(_)
+            | Row::Clock { .. } => {}
         }
     }
 
@@ -300,6 +333,8 @@ fn height(row: &Row) -> i32 {
             TRAY_CELL * (icons.len() as i32 + TRAY_COLUMNS - 1).div_euclid(TRAY_COLUMNS) + TRAY_TIP
         }
         Row::Note(_) => 32,
+        Row::Clock { .. } => 108,
+        Row::Memo { height, .. } => *height,
     }
 }
 
@@ -334,7 +369,7 @@ impl Look<'_> {
 
     /// Línea de color arriba y el mismo color que se apaga hacia abajo.
     fn card(&self, card: &Card, area: Rect) -> Result<()> {
-        let radius = self.px(CARD_RADIUS) as f32;
+        let radius = self.px(self.layout.frame.radius) as f32;
         let visible = self.at(area);
         self.painter.fill(visible, radius, self.text, 0.05)?;
         let tone = self.tone;
@@ -413,10 +448,62 @@ impl Look<'_> {
             } => self.meter(name, detail, *percent, area),
             Row::Month(month) => self.month(month, area),
             Row::Tray(icons) => self.tray(icons, area),
+            Row::Clock { time, date } => {
+                let visible = self.at(area);
+                let middle = visible.top + self.px(76);
+                let above = Rect {
+                    bottom: middle,
+                    ..visible
+                };
+                let below = Rect {
+                    top: middle,
+                    ..visible
+                };
+                self.painter
+                    .label(time, Font::Time, above, self.text, 1.0)?;
+                self.painter
+                    .label(date, Font::Strong, below, self.tone, 1.0)
+            }
+            Row::Memo {
+                text,
+                caret,
+                selected,
+                ..
+            } => self.memo(text, *caret, *selected, area),
             Row::Note(text) => self
                 .painter
                 .label(text, Font::Hint, self.at(area), self.text, 0.65),
         }
+    }
+
+    fn memo(&self, text: &str, caret: Option<u32>, selected: bool, area: Rect) -> Result<()> {
+        let visible = self.at(area);
+        if selected {
+            let radius = self.px(4) as f32;
+            self.painter.fill(visible, radius, self.tone, 0.3)?;
+        }
+        if text.is_empty() && caret.is_none() {
+            let hint = "Pulsa para escribir";
+            return self
+                .painter
+                .label(hint, Font::Note, visible, self.text, 0.5);
+        }
+        self.painter
+            .label(text, Font::Note, visible, self.text, 1.0)?;
+        let Some(index) = caret else { return Ok(()) };
+        let scale = self.layout.dpi as f32 / 96.0;
+        let (x, y, height) = self
+            .gpu
+            .caret_at(text, Font::Note, scale, visible.width(), index);
+        let left = visible.left + x.round() as i32;
+        let top = visible.top + y.round() as i32;
+        let line = Rect {
+            left,
+            top,
+            right: left + self.px(2),
+            bottom: top + height.round() as i32,
+        };
+        self.painter.fill(line, 0.0, self.tone, 1.0)
     }
 
     fn media(&self, media: &Media, area: Rect) -> Result<()> {

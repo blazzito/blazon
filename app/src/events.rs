@@ -19,13 +19,14 @@ use windows::Win32::{
         Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED},
         WindowsAndMessaging::{
             DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EndMenu, KillTimer,
-            MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
-            RegisterWindowMessageW, SetTimer, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
-            WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED,
-            WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST,
-            WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
+            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+            EndMenu, KillTimer, MA_NOACTIVATE, PostMessageW, PostQuitMessage,
+            RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, WA_INACTIVE,
+            WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
+            WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+            WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE,
+            WM_TIMER,
         },
     },
 };
@@ -88,6 +89,8 @@ pub enum Event {
     Key(Key),
     /// Ha llegado una consulta de un panel.
     Panel,
+    /// Lo mismo, para los widgets.
+    WidgetData,
     /// Toca refrescar o cerrar una ventana.
     Tick(HWND),
     /// Se ha pulsado el botón izquierdo, aún sin soltar.
@@ -143,6 +146,7 @@ pub enum Source {
     Tray,
     Badges,
     Panel,
+    Widgets,
 }
 
 thread_local! {
@@ -173,6 +177,7 @@ pub fn listen(controller: HWND) {
         let _ = RegisterShellHookWindow(controller);
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
@@ -210,6 +215,13 @@ pub fn schedule_hide(bar: HWND) {
 /// Repite [`Event::Tick`] hasta que se destruya la ventana.
 pub fn schedule_tick(window: HWND, milliseconds: u32) {
     set_timer(window, TIMER_TICK, milliseconds);
+}
+
+pub fn stop_tick(window: HWND) {
+    // SAFETY: Ventana de este hilo.
+    unsafe {
+        let _ = KillTimer(Some(window), TIMER_TICK);
+    }
 }
 
 pub fn windows_may_have_changed() {
@@ -318,6 +330,7 @@ pub unsafe extern "system" fn controller_proc(
             code if code == Source::Tray as usize => push(Event::Tray),
             code if code == Source::Badges as usize => push(Event::Badges),
             code if code == Source::Panel as usize => push(Event::Panel),
+            code if code == Source::Widgets as usize => push(Event::WidgetData),
             code if code == Source::Apps as usize => push(Event::Apps),
             code if code == Source::Seed as usize => push(Event::Appearance),
             code if code == Source::Wallpaper as usize => {
@@ -461,6 +474,20 @@ pub unsafe extern "system" fn popup_proc(
         // SAFETY: Se reenvía sin cambios.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+pub unsafe extern "system" fn widget_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Pulsarlo no le quita el foco a nadie; las notas lo piden ellas.
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    // SAFETY: Se reenvía sin cambios.
+    unsafe { popup_proc(hwnd, message, wparam, lparam) }
 }
 
 const fn position(lparam: LPARAM) -> (i32, i32) {

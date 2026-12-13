@@ -3,7 +3,10 @@
 use std::{collections::HashMap, path::PathBuf, thread};
 
 use anyhow::Result;
-use blazon_config::{CONFIG_FILE, Config, choose_theme, load_pins, save_pins, themes};
+use blazon_config::{
+    CONFIG_FILE, Config, EdgeName, Position, WidgetKind, choose_position, choose_theme, load_pins,
+    save_pins, themes,
+};
 use blazon_core::{Edge, Rect, until_next_minute};
 use blazon_win::{
     appearance, apps,
@@ -14,18 +17,16 @@ use blazon_win::{
     monitors::{self, Monitor},
     network,
     session::SessionAction,
-    signal, taskbar,
+    signal, startup, taskbar,
     tasks::{self, Tasks},
     tray::{Press, Tray, TrayIcon},
     volume::Volume,
 };
 use windows::Win32::{
-    Foundation::{HINSTANCE, HWND, POINT},
+    Foundation::{HINSTANCE, HWND},
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
     UI::Input::KeyboardAndMouse::{VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP},
-    UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, GetCursorPos, PostQuitMessage, WHEEL_DELTA,
-    },
+    UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, PostQuitMessage, WHEEL_DELTA},
 };
 
 use crate::{
@@ -43,10 +44,12 @@ use crate::{
     log,
     menu::{self, Entry},
     modules::Action,
-    panel::{self, Kind, Panel, Target},
+    panel::{self, Anchor, Kind, Panel, Target},
     render::Gpu,
     state::State,
     theme::Theme,
+    widgets::Widgets,
+    window,
 };
 
 /// Filas que avanza el launcher con cada muesca de la rueda.
@@ -64,6 +67,9 @@ pub struct Shell {
     panel_changed: bool,
     bars: Vec<Bar>,
     corners: Vec<Corners>,
+    widgets: Widgets,
+    /// Falta comprobar si hay que dibujar algún widget.
+    widgets_changed: bool,
     gpu: Gpu,
     /// Solo si Windows tiene activadas las transparencias.
     blur: Option<Blur>,
@@ -132,6 +138,8 @@ impl Shell {
             panel_changed: false,
             bars: Vec::new(),
             corners: Vec::new(),
+            widgets: Widgets::new(&folder),
+            widgets_changed: true,
             gpu: Gpu::new(&config.style.font)?,
             blur: None,
             theme,
@@ -184,6 +192,10 @@ impl Shell {
             panel.draw(&self.gpu, &self.state)?;
         }
         self.panel_changed = false;
+        if changed || self.widgets_changed {
+            self.widgets.refresh(&self.gpu, &self.state)?;
+        }
+        self.widgets_changed = false;
         self.place_corners()?;
         self.gpu.present()
     }
@@ -207,7 +219,11 @@ impl Shell {
                 self.take_tray();
                 false
             }
-            Event::Windows => self.update_windows()?,
+            Event::Windows => {
+                self.widgets.windows_changed();
+                self.widgets_changed = true;
+                self.update_windows()?
+            }
             Event::Flash(hwnd) => {
                 let new = !self.state.flashing.contains(&hwnd)
                     && self
@@ -263,6 +279,11 @@ impl Shell {
                 self.show_indicator()?;
                 false
             }
+            Event::WidgetData => {
+                self.widgets.receive();
+                self.widgets_changed = true;
+                false
+            }
             Event::Panel => {
                 if let Some(panel) = &mut self.panel {
                     panel.receive();
@@ -274,6 +295,9 @@ impl Shell {
                 if let Some(panel) = self.panel_at(hwnd) {
                     panel.tick();
                     self.panel_changed = true;
+                } else if self.widgets.has(hwnd) {
+                    self.widgets.tick(hwnd);
+                    self.widgets_changed = true;
                 } else if self
                     .indicator
                     .as_ref()
@@ -286,7 +310,9 @@ impl Shell {
             Event::Press(hwnd, x, y) => {
                 if let Some(panel) = self.panel_at(hwnd) {
                     let outcome = panel.press(x, y);
-                    self.finish_panel(outcome);
+                    self.finish_panel(outcome)?;
+                } else {
+                    self.widgets.press(hwnd, x, y);
                 }
                 false
             }
@@ -294,6 +320,9 @@ impl Shell {
                 if let Some(launcher) = &mut self.launcher {
                     launcher.text(&self.catalog, letter);
                     self.launcher_changed = true;
+                } else {
+                    self.widgets.text(letter);
+                    self.widgets_changed = true;
                 }
                 false
             }
@@ -303,7 +332,10 @@ impl Shell {
                     self.finish(outcome);
                 } else if let Some(panel) = &mut self.panel {
                     let outcome = panel.key(key);
-                    self.finish_panel(outcome);
+                    self.finish_panel(outcome)?;
+                } else {
+                    self.widgets.key(&self.gpu, key);
+                    self.widgets_changed = true;
                 }
                 false
             }
@@ -311,7 +343,10 @@ impl Shell {
                 if self.launcher_at(hwnd).is_some() {
                     self.close_launcher();
                 } else if self.panel_at(hwnd).is_some() {
-                    self.close_panel();
+                    self.close_panel()?;
+                } else if self.widgets.has(hwnd) {
+                    self.widgets.dismiss(hwnd);
+                    self.widgets_changed = true;
                 }
                 false
             }
@@ -332,8 +367,11 @@ impl Shell {
                     self.launcher_changed |= launcher.pointer(x, y);
                 } else if let Some(panel) = self.panel_at(hwnd) {
                     if let Some(outcome) = panel.pointer(Some((x, y))) {
-                        self.finish_panel(outcome);
+                        self.finish_panel(outcome)?;
                     }
+                } else if self.widgets.has(hwnd) {
+                    self.widgets.pointer(hwnd, Some((x, y)), &self.monitors)?;
+                    self.widgets_changed = true;
                 } else if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.pointer(&self.gpu, &self.state, Some((x, y)))?;
                 }
@@ -342,6 +380,9 @@ impl Shell {
             Event::PointerLeft(hwnd) => {
                 if let Some(panel) = self.panel_at(hwnd) {
                     self.panel_changed |= panel.pointer(None).is_some();
+                } else if self.widgets.has(hwnd) {
+                    self.widgets.pointer(hwnd, None, &self.monitors)?;
+                    self.widgets_changed = true;
                 } else if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.pointer(&self.gpu, &self.state, None)?;
                     if bar.autohides() {
@@ -351,7 +392,11 @@ impl Shell {
                 false
             }
             Event::HideDue(hwnd) => {
-                if let Some(bar) = find(&mut self.bars, hwnd) {
+                // Lo que ha abierto la barra sigue a su lado: se espera.
+                if self.panel.is_none()
+                    && self.launcher.is_none()
+                    && let Some(bar) = find(&mut self.bars, hwnd)
+                {
                     bar.tuck()?;
                 }
                 false
@@ -364,7 +409,11 @@ impl Shell {
                 false
             }
             Event::Click(hwnd, button, x, y) if self.panel_at(hwnd).is_some() => {
-                self.click_panel(button, x, y);
+                self.click_panel(button, x, y)?;
+                false
+            }
+            Event::Click(hwnd, button, x, y) if self.widgets.has(hwnd) => {
+                self.click_widget(hwnd, button, x, y)?;
                 false
             }
             Event::Click(hwnd, button, x, y) => {
@@ -375,7 +424,7 @@ impl Shell {
                 }
                 // Pulsar lo que lo abrió lo cierra, y lo demás lo cambia.
                 let open = self.panel.as_ref().map(Panel::kind);
-                self.close_panel();
+                self.close_panel()?;
                 let wanted = action.as_ref().and_then(panel_of);
                 if button == Button::Left && wanted.is_some() && wanted == open {
                     return Ok(false);
@@ -419,7 +468,7 @@ impl Shell {
             (Button::Right, Some(Action::Network)) => launch("ms-settings:network".into()),
             (Button::Right, Some(Action::Volume)) => launch("ms-settings:sound".into()),
             (Button::Right, Some(Action::Clock)) => launch("ms-settings:dateandtime".into()),
-            (Button::Right, _) => self.bar_menu(hwnd),
+            (Button::Right, _) => self.bar_menu(hwnd)?,
             (Button::Left | Button::Middle, _) => {}
         }
         Ok(false)
@@ -434,27 +483,46 @@ impl Shell {
         let bar = self.bars.iter().find(|open| open.hwnd() == bar);
         let anchor = bar.and_then(|bar| bar.anchor(action));
         if let (Some(anchor), Some(kind)) = (anchor, panel_of(action)) {
-            self.panel = Some(Panel::open(
-                &self.gpu,
-                self.blur.as_ref(),
-                self.instance,
-                self.config.launcher.clone(),
-                kind,
-                anchor,
-                &self.state,
-            )?);
+            self.show_panel(kind, anchor)?;
         }
         Ok(())
     }
 
-    fn close_panel(&mut self) {
+    fn show_panel(&mut self, kind: Kind, anchor: Anchor) -> Result<()> {
+        self.panel = Some(Panel::open(
+            &self.gpu,
+            self.blur.as_ref(),
+            self.instance,
+            self.config.launcher.clone(),
+            kind,
+            anchor,
+            &self.state,
+        )?);
+        Ok(())
+    }
+
+    fn close_panel(&mut self) -> Result<()> {
         if let Some(panel) = self.panel.take() {
             panel.close();
+            // Los widgets se editan mientras su panel está abierto.
+            self.widgets.edit(false)?;
+            self.widgets_changed = true;
+            self.hide_bars();
+        }
+        Ok(())
+    }
+
+    /// Las que se ocultan solas, si el puntero ya no está en ellas.
+    fn hide_bars(&self) {
+        for bar in self.bars.iter().filter(|bar| bar.autohides()) {
+            events::schedule_hide(bar.hwnd());
         }
     }
 
-    fn click_panel(&mut self, button: Button, x: i32, y: i32) {
-        let Some(panel) = &mut self.panel else { return };
+    fn click_panel(&mut self, button: Button, x: i32, y: i32) -> Result<()> {
+        let Some(panel) = &mut self.panel else {
+            return Ok(());
+        };
         let press = match button {
             Button::Left => {
                 let outcome = panel.click(x, y);
@@ -466,14 +534,18 @@ impl Shell {
         if let Some(icon) = panel.tray_at(x, y) {
             press_icon(icon, press);
         }
+        Ok(())
     }
 
-    fn finish_panel(&mut self, outcome: panel::Outcome) {
+    fn finish_panel(&mut self, outcome: panel::Outcome) -> Result<()> {
         self.panel_changed = true;
         let command = match outcome {
-            panel::Outcome::Stay => return,
+            panel::Outcome::Stay => return Ok(()),
             panel::Outcome::Close => return self.close_panel(),
-            panel::Outcome::Tray(icon) => return press_icon(&icon, Press::Left),
+            panel::Outcome::Tray(icon) => {
+                press_icon(&icon, Press::Left);
+                return Ok(());
+            }
             panel::Outcome::Run(command) => command,
         };
         match command {
@@ -488,19 +560,91 @@ impl Shell {
                 }
             }
             panel::Command::Open(target) => {
-                self.close_panel();
+                self.close_panel()?;
                 launch(target.into());
             }
             panel::Command::Notifications => {
-                self.close_panel();
+                self.close_panel()?;
                 keys::notifications();
             }
+            panel::Command::Done => self.close_panel()?,
+            panel::Command::AddWidget(kind) => self.add_widget(kind)?,
             other => {
                 if let Some(panel) = &mut self.panel {
                     panel.run(other);
                 }
             }
         }
+        Ok(())
+    }
+
+    fn edit_widgets(&mut self, anchor: Anchor) -> Result<()> {
+        self.close_panel()?;
+        self.widgets.edit(true)?;
+        self.widgets_changed = true;
+        self.show_panel(Kind::Widgets, anchor)
+    }
+
+    /// En el monitor donde está abierto el panel.
+    fn add_widget(&mut self, kind: WidgetKind) -> Result<()> {
+        let Some(monitor) = self.panel.as_ref().map(Panel::monitor) else {
+            return Ok(());
+        };
+        let index = self.monitors.iter().position(|known| *known == monitor);
+        let area = free_area(&self.bars, &monitor);
+        self.widgets
+            .add(kind, index.unwrap_or_default() + 1, monitor, area);
+        self.build_widgets()
+    }
+
+    fn build_widgets(&mut self) -> Result<()> {
+        self.widgets_changed = true;
+        self.widgets.build(
+            &self.gpu,
+            self.blur.as_ref(),
+            self.instance,
+            &self.config.widgets,
+            &self.monitors,
+        )?;
+        self.widgets.windows_changed();
+        self.widgets.refresh(&self.gpu, &self.state)
+    }
+
+    fn click_widget(&mut self, hwnd: HWND, button: Button, x: i32, y: i32) -> Result<()> {
+        self.widgets_changed = true;
+        match button {
+            Button::Left => {
+                // Una nota escrita no se recupera: se pregunta antes.
+                if self.widgets.click(&self.gpu, hwnd, x, y)
+                    && (!self.widgets.has_text(hwnd) || confirms_removal(hwnd))
+                {
+                    self.widgets.remove(hwnd);
+                }
+            }
+            Button::Right if !self.widgets.is_editing() => {
+                let remove = if self.widgets.has_text(hwnd) {
+                    "Quitar la nota y su texto"
+                } else {
+                    "Quitar"
+                };
+                let entries = vec![
+                    Entry::Command("Mover y añadir widgets".into(), false),
+                    Entry::Separator,
+                    Entry::Command(remove.into(), true),
+                ];
+                match menu::show(hwnd, entries) {
+                    Some(true) => self.widgets.remove(hwnd),
+                    Some(false) => {
+                        if let Some((monitor, rect)) = self.widgets.place_of(hwnd) {
+                            self.edit_widgets(beside(monitor, rect))?;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Button::Middle | Button::Right => {}
+        }
+        Ok(())
     }
 
     /// Enseña el volumen en el monitor del puntero, salvo que ya se vea en el
@@ -538,7 +682,7 @@ impl Shell {
             self.close_launcher();
             return Ok(());
         }
-        self.close_panel();
+        self.close_panel()?;
         let monitor = self.monitors.iter().find(|monitor| wanted(monitor));
         if let Some(&monitor) = monitor.or(self.monitors.first()) {
             self.catalog
@@ -559,6 +703,7 @@ impl Shell {
     fn close_launcher(&mut self) {
         if let Some(launcher) = self.launcher.take() {
             launcher.close();
+            self.hide_bars();
         }
     }
 
@@ -688,7 +833,11 @@ impl Shell {
         let step = self.config.volume.step;
         if let Some(panel) = self.panel_at(hwnd) {
             let outcome = panel.wheel(notches, step);
-            self.finish_panel(outcome);
+            return self.finish_panel(outcome);
+        }
+        if self.widgets.has(hwnd) {
+            self.widgets.wheel(hwnd, notches);
+            self.widgets_changed = true;
             return Ok(());
         }
         let action = find(&mut self.bars, hwnd).and_then(|bar| bar.hovered().cloned());
@@ -769,10 +918,13 @@ impl Shell {
         false
     }
 
-    fn bar_menu(&self, bar: HWND) {
+    fn bar_menu(&mut self, bar: HWND) -> Result<()> {
         enum Choice {
             Theme(String),
+            Position(&'static str),
+            Widgets,
             Edit,
+            Startup,
             TaskManager,
             Quit,
         }
@@ -785,9 +937,34 @@ impl Shell {
                 Entry::Command(name, choice)
             }
         }));
+        entries.push(Entry::Separator);
+        entries.push(Entry::Title("Posición de la barra".into()));
+        let position = self.config.position;
+        entries.extend(
+            [
+                ("Arriba", "top", Position::Edge(EdgeName::Top)),
+                ("Abajo", "bottom", Position::Edge(EdgeName::Bottom)),
+                ("Izquierda", "left", Position::Edge(EdgeName::Left)),
+                ("Derecha", "right", Position::Edge(EdgeName::Right)),
+                ("La del tema", "auto", Position::Auto),
+            ]
+            .map(|(label, name, value)| {
+                if value == position {
+                    Entry::Checked(label.into(), Choice::Position(name))
+                } else {
+                    Entry::Command(label.into(), Choice::Position(name))
+                }
+            }),
+        );
         entries.extend([
             Entry::Separator,
+            Entry::Command("Widgets del escritorio".into(), Choice::Widgets),
             Entry::Command("Editar configuración".into(), Choice::Edit),
+            if startup::is_enabled() {
+                Entry::Checked("Abrir con Windows".into(), Choice::Startup)
+            } else {
+                Entry::Command("Abrir con Windows".into(), Choice::Startup)
+            },
             Entry::Command("Administrador de tareas".into(), Choice::TaskManager),
             Entry::Separator,
             Entry::Command("Salir de Blazon".into(), Choice::Quit),
@@ -798,12 +975,29 @@ impl Shell {
         }
         match menu::show(bar, entries) {
             Some(Choice::Theme(name)) => self.set_theme(&name),
+            Some(Choice::Position(name)) => {
+                if let Err(error) = choose_position(&self.folder, name) {
+                    log(&format!("no se pudo mover la barra: {error}"));
+                }
+            }
+            Some(Choice::Widgets) => {
+                let bar = self.bars.iter().find(|open| open.hwnd() == bar);
+                if let Some(anchor) = bar.map(Bar::anchor_at_pointer) {
+                    self.edit_widgets(anchor)?;
+                }
+            }
             Some(Choice::Edit) => self.edit_config(),
+            Some(Choice::Startup) => {
+                if let Err(error) = startup::set(!startup::is_enabled()) {
+                    log(&format!("no se pudo cambiar el inicio: {error}"));
+                }
+            }
             Some(Choice::TaskManager) => launch("taskmgr.exe".into()),
             // SAFETY: Termina el bucle de este hilo.
             Some(Choice::Quit) => unsafe { PostQuitMessage(0) },
             None => {}
         }
+        Ok(())
     }
 
     fn set_theme(&self, name: &str) {
@@ -875,12 +1069,16 @@ impl Shell {
         if let Some(pins) = load_pins(&self.folder) {
             self.state.pins = pins;
         }
+        // Lo que escribe Blazon ya lo tiene; esto es para cambios a mano.
+        if self.widgets.reload() {
+            self.build_widgets()?;
+        }
         match Config::load(&self.folder) {
             Ok(config) => {
                 self.state.config_error = None;
                 if config != self.config {
                     self.close_launcher();
-                    self.close_panel();
+                    self.close_panel()?;
                     self.config = config;
                     self.update_hotkeys();
                     self.gpu.set_font(&self.config.style.font);
@@ -933,8 +1131,9 @@ impl Shell {
     /// Crea todas las barras de nuevo, según la configuración y los monitores.
     fn rebuild(&mut self) -> Result<()> {
         // Estaban colocados según las barras de antes.
-        self.close_panel();
+        self.close_panel()?;
         self.indicator = None;
+        self.widgets.clear();
         self.bars.clear();
         self.corners.clear();
         if !appearance::has_transparency() {
@@ -946,22 +1145,25 @@ impl Shell {
         }
         self.monitors = monitors::all();
         let screens: Vec<Rect> = self.monitors.iter().map(|monitor| monitor.rect).collect();
-        for config in &self.config.bars {
-            for (index, &monitor) in self.monitors.iter().enumerate() {
-                if config.monitor.includes(index, monitor.is_primary()) {
-                    let mut bar = Bar::new(
-                        &self.gpu,
-                        self.blur.as_ref(),
-                        self.instance,
-                        config.clone(),
-                        config.edge.resolve(Edge::outer(monitor.rect, &screens)),
-                        monitor,
-                        &self.state,
-                    )?;
-                    let covered = self.state.is_covered(monitor.handle);
-                    bar.set_covered(&self.gpu, &self.state, covered)?;
-                    self.bars.push(bar);
-                }
+        for (index, &monitor) in self.monitors.iter().enumerate() {
+            let on_screen =
+                |bar: &blazon_config::Bar| bar.monitor.includes(index, monitor.is_primary());
+            let outer = Edge::outer(monitor.rect, &screens);
+            let edges = self.config.edges(outer, on_screen);
+            let bars = self.config.bars.iter().zip(edges);
+            for (config, edge) in bars.filter(|(bar, _)| on_screen(bar)) {
+                let mut bar = Bar::new(
+                    &self.gpu,
+                    self.blur.as_ref(),
+                    self.instance,
+                    config.clone(),
+                    edge,
+                    monitor,
+                    &self.state,
+                )?;
+                let covered = self.state.is_covered(monitor.handle);
+                bar.set_covered(&self.gpu, &self.state, covered)?;
+                self.bars.push(bar);
             }
         }
         // Las barras ya se ven; lo que sigue espera a Explorer, que tarda.
@@ -971,6 +1173,7 @@ impl Shell {
             bar.place(&self.gpu, &self.state)?;
         }
         self.create_corners()?;
+        self.build_widgets()?;
         self.gpu.present()
     }
 
@@ -1020,6 +1223,7 @@ impl Shell {
         self.launcher = None;
         self.panel = None;
         self.indicator = None;
+        self.widgets.clear();
         self.bars.clear();
         self.corners.clear();
         self.gpu = Gpu::new(&self.config.style.font)?;
@@ -1032,6 +1236,8 @@ impl Drop for Shell {
         self.launcher = None;
         self.panel = None;
         self.indicator = None;
+        // Guarda la nota que se estuviera escribiendo.
+        self.widgets.clear();
         // Primero se libera el espacio y luego vuelve la barra de Windows.
         self.bars.clear();
         self.tray = None;
@@ -1051,12 +1257,31 @@ const fn panel_of(action: &Action) -> Option<Kind> {
 
 /// El programa abre su menú o su ventana, que se quedan con el foco.
 fn press_icon(icon: &TrayIcon, press: Press) {
-    let mut pointer = POINT::default();
-    // SAFETY: Estructura local.
-    unsafe {
-        let _ = GetCursorPos(&mut pointer);
+    let (x, y) = window::cursor();
+    icon.press(press, x, y);
+}
+
+/// Junto a un widget, hacia el centro de su monitor.
+const fn beside(monitor: Monitor, rect: Rect) -> Anchor {
+    let middle = (monitor.rect.left + monitor.rect.right) / 2;
+    Anchor {
+        edge: if (rect.left + rect.right) / 2 < middle {
+            Edge::Left
+        } else {
+            Edge::Right
+        },
+        bar: rect,
+        item: rect,
+        monitor,
     }
-    icon.press(press, pointer.x, pointer.y);
+}
+
+fn confirms_removal(widget: HWND) -> bool {
+    let entries = vec![
+        Entry::Command("Quitar la nota y su texto".into(), true),
+        Entry::Command("Conservarla".into(), false),
+    ];
+    menu::show(widget, entries) == Some(true)
 }
 
 fn session_menu(bar: HWND) {
@@ -1080,10 +1305,8 @@ fn end_session(action: SessionAction) {
 }
 
 fn monitor_under_pointer(monitor: &Monitor) -> bool {
-    let mut pointer = POINT::default();
-    // SAFETY: Estructura local.
-    let known = unsafe { GetCursorPos(&mut pointer) }.is_ok();
-    known && monitor.rect.contains(pointer.x, pointer.y)
+    let (x, y) = window::cursor();
+    monitor.rect.contains(x, y)
 }
 
 fn launch(target: String) {
