@@ -20,6 +20,27 @@ pub struct Palette {
     pub attention: Rgb,
 }
 
+impl Palette {
+    /// Pariente del acento con otro tono, para distinguir secciones. `turn` es
+    /// la parte de la rueda de color que se avanza.
+    pub fn tone(&self, turn: f32) -> Rgb {
+        let Lch { l, c, h } = self.accent.lch();
+        let h = h + turn * TAU;
+        Lch { l, c, h }.rgb()
+    }
+
+    /// Lo que mejor se lee sobre `attention`: el fondo o el texto.
+    pub fn on_attention(&self) -> Rgb {
+        let light = |color: Rgb| color.lch().l;
+        let distance = |color| (light(color) - light(self.attention)).abs();
+        if distance(self.background) > distance(self.text) {
+            self.background
+        } else {
+            self.text
+        }
+    }
+}
+
 /// Claridad de 0 a 1, intensidad del color y tono en radianes.
 #[derive(Clone, Copy, Debug)]
 struct Lch {
@@ -60,6 +81,16 @@ impl Rgb {
             byte(self.g),
             byte(self.b)
         )
+    }
+
+    /// `amount` es la parte de `other`, de 0 a 1.
+    pub fn mix(self, other: Self, amount: f32) -> Self {
+        let blend = |a: f32, b: f32| a + (b - a) * amount;
+        Self {
+            r: blend(self.r, other.r),
+            g: blend(self.g, other.g),
+            b: blend(self.b, other.b),
+        }
     }
 
     fn lch(self) -> Lch {

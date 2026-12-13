@@ -1,6 +1,7 @@
 //! Lógica de Blazon que no depende de Windows.
 
 pub mod calc;
+pub mod calendar;
 pub mod color;
 pub mod input;
 pub mod layout;

@@ -80,15 +80,22 @@ impl Volume {
         }
     }
 
-    /// Sube o baja el volumen `delta` puntos y, como Windows, quita el silencio.
+    /// Sube o baja el volumen `delta` puntos.
     pub fn change(&self, delta: i32) {
+        if let Some(level) = self.level() {
+            self.set((level.percent as i32 + delta).clamp(0, 100) as u32);
+        }
+    }
+
+    /// Como Windows, quita el silencio.
+    pub fn set(&self, percent: u32) {
         let (Some(endpoint), Some(level)) = (&self.endpoint, self.level()) else {
             return;
         };
-        let percent = (level.percent as i32 + delta).clamp(0, 100);
         // SAFETY: Objeto COM válido.
         unsafe {
-            let _ = endpoint.SetMasterVolumeLevelScalar(percent as f32 / 100.0, std::ptr::null());
+            let _ = endpoint
+                .SetMasterVolumeLevelScalar(percent.min(100) as f32 / 100.0, std::ptr::null());
             if level.muted {
                 let _ = endpoint.SetMute(false, std::ptr::null());
             }

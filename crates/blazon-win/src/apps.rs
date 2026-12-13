@@ -12,23 +12,26 @@ use windows::{
     Win32::{
         Foundation::SIZE,
         Graphics::Gdi::{
-            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
-            GetDIBits, GetObjectW, ReleaseDC,
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetDIBits, GetObjectW,
+            ReleaseDC, SelectObject,
         },
-        Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+        Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription},
         System::Com::{
             CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
             StructuredStorage::PropVariantToStringAlloc,
         },
         UI::{
             Shell::{
-                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
+                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
                 IShellItemImageFactory, IShellLinkW, KF_FLAG_DEFAULT,
                 PropertiesSystem::IPropertyStore, SHCreateItemFromParsingName,
                 SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
                 SIIGBF_ICONONLY, ShellExecuteW, ShellLink,
             },
-            WindowsAndMessaging::SW_SHOWNORMAL,
+            WindowsAndMessaging::{
+                DI_NORMAL, DrawIconEx, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL,
+            },
         },
     },
     core::{HSTRING, Interface, PCWSTR, w},
@@ -37,9 +40,97 @@ use windows::{
 pub const EXPLORER: &str = r"shell:AppsFolder\Microsoft.Windows.Explorer";
 
 /// Icono cuadrado en BGRA con alfa premultiplicado, de arriba abajo.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
     pub size: u32,
     pub pixels: Vec<u8>,
+}
+
+impl Icon {
+    /// Copia un icono de Windows, también los antiguos sin canal alfa: se dibuja
+    /// sobre negro y sobre blanco, y lo que cambia es lo transparente.
+    ///
+    /// # Safety
+    /// `icon` debe ser un icono o nulo, aunque ya se haya destruido.
+    pub unsafe fn from_handle(icon: HICON) -> Option<Self> {
+        if icon.is_invalid() {
+            return None;
+        }
+        let side = icon_side(icon)?;
+        let black = draw_icon(icon, side, 0)?;
+        let white = draw_icon(icon, side, 255)?;
+        let mut pixels = black;
+        let (drawn, _) = pixels.as_chunks_mut::<4>();
+        for (pixel, white) in drawn.iter_mut().zip(white.as_chunks::<4>().0) {
+            pixel[3] = 255 - white[1].saturating_sub(pixel[1]);
+        }
+        Some(Self { size: side, pixels })
+    }
+}
+
+fn icon_side(icon: HICON) -> Option<u32> {
+    let mut info = ICONINFO::default();
+    let mut shape = BITMAP::default();
+    // SAFETY: Los mapas de bits que entrega son copias, y se liberan aquí.
+    unsafe {
+        GetIconInfo(icon, &mut info).ok()?;
+        let bitmap = if info.hbmColor.is_invalid() {
+            info.hbmMask
+        } else {
+            info.hbmColor
+        };
+        GetObjectW(
+            bitmap.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&raw mut shape).cast()),
+        );
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+    }
+    (shape.bmWidth > 0).then(|| shape.bmWidth.min(64) as u32)
+}
+
+fn draw_icon(icon: HICON, side: u32, background: u8) -> Option<Vec<u8>> {
+    let info = bitmap_info(side);
+    let length = (side * side * 4) as usize;
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: `bits` apunta a `length` bytes mientras viva el mapa de bits; todo
+    // se libera antes de salir.
+    unsafe {
+        let context = CreateCompatibleDC(None);
+        let bitmap = CreateDIBSection(Some(context), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let pixels = bitmap.as_ref().ok().and_then(|bitmap| {
+            let old = SelectObject(context, (*bitmap).into());
+            std::ptr::write_bytes(bits.cast::<u8>(), background, length);
+            let size = side as i32;
+            let drawn = DrawIconEx(context, 0, 0, icon, size, size, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), length).to_vec();
+            SelectObject(context, old);
+            drawn.is_ok().then_some(pixels)
+        });
+        if let Ok(bitmap) = bitmap {
+            let _ = DeleteObject(bitmap.into());
+        }
+        let _ = DeleteDC(context);
+        pixels
+    }
+}
+
+fn bitmap_info(side: u32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: side as i32,
+            // Negativa: filas de arriba abajo.
+            biHeight: -(side as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// Identidad abrible de un AUMID, si está en el menú Inicio.
@@ -50,7 +141,12 @@ pub fn installed(aumid: &str) -> Option<String> {
 
 /// Nombre legible para menús.
 pub fn name(app: &str) -> String {
-    let display = item(app).and_then(|item| display_name(&item, SIGDN_NORMALDISPLAY));
+    let item = item(app);
+    // Un programa suelto se llama como diga su descripción, no su archivo.
+    if let Some(name) = item.as_ref().and_then(description) {
+        return name;
+    }
+    let display = item.and_then(|item| display_name(&item, SIGDN_NORMALDISPLAY));
     let name = display.unwrap_or_else(|| app.rsplit('\\').next().unwrap_or(app).to_owned());
     name.strip_suffix(".exe").unwrap_or(&name).to_owned()
 }
@@ -132,19 +228,7 @@ pub fn icon(app: &str, size: u32) -> Option<Icon> {
             Some((&raw mut shape).cast()),
         );
         let side = shape.bmWidth.min(shape.bmHeight).max(0) as u32;
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: side as i32,
-                // Negativa: filas de arriba abajo.
-                biHeight: -(side as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut info = bitmap_info(side);
         let mut pixels = vec![0u8; (side * side * 4) as usize];
         let screen = GetDC(None);
         let lines = GetDIBits(
@@ -174,6 +258,17 @@ pub fn windows_pins() -> Vec<String> {
         .collect();
     links.sort();
     links.iter().filter_map(|link| link_target(link)).collect()
+}
+
+fn description(item: &IShellItem) -> Option<String> {
+    // SAFETY: La cadena devuelta se copia y se libera aquí.
+    unsafe {
+        let item: IShellItem2 = item.cast().ok()?;
+        let text = item.GetString(&PKEY_FileDescription).ok()?;
+        let copy = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        copy.filter(|text| !text.trim().is_empty())
+    }
 }
 
 fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {

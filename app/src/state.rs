@@ -1,7 +1,12 @@
 //! Lo que muestran las barras en cada momento.
 
+use std::{collections::HashMap, sync::Arc};
+
 use blazon_core::color::Palette;
-use blazon_win::{desktops::Desktops, network::Network, tasks::Window, volume::Level};
+use blazon_win::{
+    apps::Icon, badges::Badge, desktops::Desktops, network::Network, tasks::Window, tray::TrayIcon,
+    volume::Level,
+};
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::HMONITOR};
 
 pub struct State {
@@ -15,6 +20,12 @@ pub struct State {
     pub pins: Vec<String>,
     /// Aplicaciones abiertas, en el orden en que aparecieron.
     pub opened: Vec<String>,
+    /// Avisos de las aplicaciones de la Tienda, por AUMID.
+    pub badges: HashMap<String, Badge>,
+    /// Dibujos que ponen las demás sobre el icono de una ventana.
+    pub overlays: HashMap<isize, Arc<Icon>>,
+    /// Iconos de la bandeja. Solo se ven en su panel.
+    pub tray: Vec<TrayIcon>,
     /// Ventanas que piden atención.
     pub flashing: Vec<HWND>,
     pub config_error: Option<String>,
@@ -29,6 +40,14 @@ pub struct Scope {
     pub monitor: Option<HMONITOR>,
     /// También las fijadas que no están abiertas.
     pub unopened: bool,
+}
+
+/// Aviso sobre el icono de una aplicación.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    /// Vacío si avisa sin decir cuántos.
+    Text(String),
+    Image(Arc<Icon>),
 }
 
 pub struct Tile<'a> {
@@ -94,6 +113,23 @@ impl State {
             .collect()
     }
 
+    /// Número o dibujo de aviso de una aplicación.
+    pub fn mark(&self, tile: &Tile) -> Option<Mark> {
+        let overlay = tile
+            .windows
+            .iter()
+            .find_map(|window| self.overlays.get(&(window.hwnd.0 as isize)));
+        if let Some(image) = overlay {
+            return Some(Mark::Image(Arc::clone(image)));
+        }
+        let aumid = tile.app.strip_prefix(r"shell:AppsFolder\")?;
+        self.badges.get(aumid).map(|badge| match badge {
+            Badge::Count(count @ ..100) => Mark::Text(count.to_string()),
+            Badge::Count(_) => Mark::Text("99+".into()),
+            Badge::Dot => Mark::Text(String::new()),
+        })
+    }
+
     pub fn is_pinned(&self, app: &str) -> bool {
         self.pins.iter().any(|pin| same(pin, app))
     }
@@ -152,6 +188,9 @@ mod tests {
             windows: Vec::new(),
             pins: pins.iter().map(|&pin| pin.into()).collect(),
             opened: Vec::new(),
+            badges: HashMap::new(),
+            overlays: HashMap::new(),
+            tray: Vec::new(),
             flashing: Vec::new(),
             config_error: None,
             shortcut_error: None,
@@ -206,6 +245,29 @@ mod tests {
         });
         let names: Vec<&str> = tiles.iter().map(|tile| tile.app).collect();
         assert_eq!(names, ["pin", "b"]);
+    }
+
+    #[test]
+    fn marks_come_from_the_window_or_the_store_app() {
+        let mut state = state(&[r"shell:AppsFolder\Chat!App", "other"]);
+        state.badges.insert("Chat!App".into(), Badge::Count(120));
+        state.set_windows(vec![window(5, "other", 1)]);
+        let image = Arc::new(Icon {
+            size: 1,
+            pixels: vec![0; 4],
+        });
+        state.overlays.insert(5, Arc::clone(&image));
+        let everything = Scope {
+            monitor: None,
+            unopened: true,
+        };
+        let marks: Vec<_> = state
+            .tiles(everything)
+            .iter()
+            .map(|tile| state.mark(tile))
+            .collect();
+        let expected = [Some(Mark::Text("99+".into())), Some(Mark::Image(image))];
+        assert_eq!(marks, expected);
     }
 
     #[test]

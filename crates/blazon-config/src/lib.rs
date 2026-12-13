@@ -43,6 +43,7 @@ pub struct Config {
     pub style: Style,
     pub clock: Clock,
     pub launcher: Launcher,
+    pub volume: Volume,
     #[serde(rename = "bar")]
     pub bars: Vec<Bar>,
 }
@@ -107,6 +108,17 @@ pub struct Launcher {
     pub blur: bool,
     /// Órdenes propias: nombre y lo que abren.
     pub commands: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Volume {
+    /// Puntos de cada muesca de la rueda o pulsación.
+    pub step: i32,
+    /// Muestra el nivel al cambiarlo.
+    pub indicator: bool,
+    /// Atiende las teclas de volumen en lugar de Windows.
+    pub keys: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -202,6 +214,7 @@ impl Default for Config {
             style: Style::default(),
             clock: Clock::default(),
             launcher: Launcher::default(),
+            volume: Volume::default(),
             bars: vec![Bar::default()],
         }
     }
@@ -274,6 +287,16 @@ impl Default for Launcher {
             opacity: 0.85,
             blur: true,
             commands: BTreeMap::new(),
+        }
+    }
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self {
+            step: 2,
+            indicator: true,
+            keys: false,
         }
     }
 }
@@ -383,6 +406,9 @@ impl Config {
             if !valid {
                 return Err(format!("launcher: {name} debe estar {range}"));
             }
+        }
+        if !(1..=20).contains(&self.volume.step) {
+            return Err("volume: step debe estar entre 1 y 20".into());
         }
         for (index, bar) in self.bars.iter().enumerate() {
             let check = |name: &str, valid: bool, range: &str| {

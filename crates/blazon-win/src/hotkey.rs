@@ -44,6 +44,22 @@ pub struct Hotkey {
 impl Hotkey {
     /// Falla si otro programa ya usa el atajo. `key` es un código `VK_*`.
     pub fn new(window: HWND, id: i32, modifiers: Modifiers, key: u16) -> Result<Self> {
+        Self::register(window, id, modifiers, key, MOD_NOREPEAT)
+    }
+
+    /// Como [`Hotkey::new`], pero se repite mientras se mantiene pulsada.
+    pub fn repeating(window: HWND, id: i32, key: u16) -> Result<Self> {
+        let none = Modifiers::default();
+        Self::register(window, id, none, key, HOT_KEY_MODIFIERS(0))
+    }
+
+    fn register(
+        window: HWND,
+        id: i32,
+        modifiers: Modifiers,
+        key: u16,
+        base: HOT_KEY_MODIFIERS,
+    ) -> Result<Self> {
         let flags = [
             (modifiers.ctrl, MOD_CONTROL),
             (modifiers.alt, MOD_ALT),
@@ -52,9 +68,7 @@ impl Hotkey {
         ]
         .into_iter()
         .filter(|(used, _)| *used)
-        .fold(MOD_NOREPEAT, |all, (_, flag)| {
-            HOT_KEY_MODIFIERS(all.0 | flag.0)
-        });
+        .fold(base, |all, (_, flag)| HOT_KEY_MODIFIERS(all.0 | flag.0));
         // SAFETY: Ventana de este hilo.
         unsafe { RegisterHotKey(Some(window), id, flags, u32::from(key))? };
         Ok(Self { window, id })

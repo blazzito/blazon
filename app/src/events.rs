@@ -6,15 +6,15 @@
 
 use std::cell::{Cell, RefCell};
 
-use blazon_win::signal::Signal;
+use blazon_win::{signal::Signal, tray::OWN_BROADCAST};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook},
         Controls::WM_MOUSELEAVE,
         Input::KeyboardAndMouse::{
-            GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
-            VK_SHIFT,
+            GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
         },
         Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED},
         WindowsAndMessaging::{
@@ -23,9 +23,9 @@ use windows::Win32::{
             MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
             RegisterWindowMessageW, SetTimer, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
             WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED,
-            WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
+            WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST,
+            WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
         },
     },
 };
@@ -46,6 +46,14 @@ const TIMER_WINDOWS: usize = 2;
 const TIMER_CONFIG: usize = 3;
 const TIMER_HIDE: usize = 4;
 const TIMER_APPEARANCE: usize = 5;
+const TIMER_TICK: usize = 6;
+
+/// Identificadores de los atajos de teclado.
+pub const HOTKEY_LAUNCHER: i32 = 1;
+pub const HOTKEY_WINDOWS_KEY: i32 = 2;
+pub const HOTKEY_VOLUME_UP: i32 = 3;
+pub const HOTKEY_VOLUME_DOWN: i32 = 4;
+pub const HOTKEY_VOLUME_MUTE: i32 = 5;
 
 /// Los cambios de ventanas y archivos llegan en ráfagas: se espera a que
 /// terminen para atenderlas una sola vez.
@@ -69,10 +77,21 @@ pub enum Event {
     Icons,
     /// Ha llegado la lista de aplicaciones.
     Apps,
+    /// Iconos de la bandeja y avisos sobre las aplicaciones.
+    Tray,
+    Badges,
     /// Abrir o cerrar el launcher.
     Launcher,
+    /// Una tecla de volumen, si Blazon las atiende.
+    VolumeKey(VolumeKey),
     Text(char),
     Key(Key),
+    /// Ha llegado una consulta de un panel.
+    Panel,
+    /// Toca refrescar o cerrar una ventana.
+    Tick(HWND),
+    /// Se ha pulsado el botón izquierdo, aún sin soltar.
+    Press(HWND, i32, i32),
     /// Una ventana ha perdido el foco, o se le pide que se cierre.
     Dismiss(HWND),
     /// Ha cambiado algo del aspecto de Windows, como el fondo o el acento.
@@ -96,6 +115,13 @@ pub struct Key {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeKey {
+    Up,
+    Down,
+    Mute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
     Middle,
@@ -114,6 +140,9 @@ pub enum Source {
     Wallpaper,
     Seed,
     Apps,
+    Tray,
+    Badges,
+    Panel,
 }
 
 thread_local! {
@@ -178,6 +207,11 @@ pub fn schedule_hide(bar: HWND) {
     set_timer(bar, TIMER_HIDE, HIDE_DELAY_MS);
 }
 
+/// Repite [`Event::Tick`] hasta que se destruya la ventana.
+pub fn schedule_tick(window: HWND, milliseconds: u32) {
+    set_timer(window, TIMER_TICK, milliseconds);
+}
+
 pub fn windows_may_have_changed() {
     set_timer(CONTROLLER.get(), TIMER_WINDOWS, WINDOWS_SETTLE_MS);
 }
@@ -195,7 +229,13 @@ fn push(event: Event) -> LRESULT {
         }
         let repeats = matches!(
             event,
-            Event::Click(..) | Event::Wheel(..) | Event::Text(_) | Event::Key(_) | Event::Launcher
+            Event::Press(..)
+                | Event::Click(..)
+                | Event::Wheel(..)
+                | Event::Text(_)
+                | Event::Key(_)
+                | Event::Launcher
+                | Event::VolumeKey(_)
         );
         if repeats || !queue.contains(&event) {
             queue.push(event);
@@ -247,7 +287,13 @@ pub unsafe extern "system" fn controller_proc(
             }
             _ => LRESULT(0),
         },
-        WM_HOTKEY | WM_LAUNCHER => push(Event::Launcher),
+        WM_HOTKEY => push(match wparam.0 as i32 {
+            HOTKEY_VOLUME_UP => Event::VolumeKey(VolumeKey::Up),
+            HOTKEY_VOLUME_DOWN => Event::VolumeKey(VolumeKey::Down),
+            HOTKEY_VOLUME_MUTE => Event::VolumeKey(VolumeKey::Mute),
+            _ => Event::Launcher,
+        }),
+        WM_LAUNCHER => push(Event::Launcher),
         WM_TIMECHANGE => push(Event::Clock),
         WM_POWERBROADCAST => {
             // Al despertar, los temporizadores pueden llegar tarde.
@@ -269,6 +315,9 @@ pub unsafe extern "system" fn controller_proc(
             code if code == Source::AudioDevice as usize => push(Event::AudioDevice),
             code if code == Source::Network as usize => push(Event::Network),
             code if code == Source::Icons as usize => push(Event::Icons),
+            code if code == Source::Tray as usize => push(Event::Tray),
+            code if code == Source::Badges as usize => push(Event::Badges),
+            code if code == Source::Panel as usize => push(Event::Panel),
             code if code == Source::Apps as usize => push(Event::Apps),
             code if code == Source::Seed as usize => push(Event::Appearance),
             code if code == Source::Wallpaper as usize => {
@@ -296,7 +345,13 @@ pub unsafe extern "system" fn controller_proc(
             }
             LRESULT(0)
         }
-        _ if message == MESSAGES.get().explorer && message != 0 => push(Event::ExplorerRestarted),
+        _ if message == MESSAGES.get().explorer && message != 0 => {
+            // El que envía Blazon para recuperar los iconos no cuenta.
+            if wparam.0 == OWN_BROADCAST {
+                return LRESULT(0);
+            }
+            push(Event::ExplorerRestarted)
+        }
         _ if message == MESSAGES.get().shell && message != 0 => {
             if wparam.0 as u32 == HSHELL_FLASH {
                 push(Event::Flash(HWND(lparam.0 as _)));
@@ -354,12 +409,19 @@ pub unsafe extern "system" fn bar_proc(
     }
 }
 
-pub unsafe extern "system" fn launcher_proc(
+/// Launcher, paneles e indicador.
+pub unsafe extern "system" fn popup_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_LBUTTONUP {
+        // SAFETY: La tomó este hilo al pulsar, o no la tiene nadie.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     if let Some(result) = pointer_message(hwnd, message, wparam, lparam) {
         return result;
     }
@@ -386,6 +448,14 @@ pub unsafe extern "system" fn launcher_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER => push(Event::Tick(hwnd)),
+        WM_LBUTTONDOWN => {
+            // Para seguir el arrastre aunque el puntero salga de la ventana.
+            // SAFETY: Ventana de este hilo.
+            unsafe { SetCapture(hwnd) };
+            let (x, y) = position(lparam);
+            push(Event::Press(hwnd, x, y))
+        }
         WM_ACTIVATE if wparam.0 as u32 & 0xFFFF == WA_INACTIVE => push(Event::Dismiss(hwnd)),
         WM_CLOSE => push(Event::Dismiss(hwnd)),
         // SAFETY: Se reenvía sin cambios.
@@ -393,10 +463,13 @@ pub unsafe extern "system" fn launcher_proc(
     }
 }
 
+const fn position(lparam: LPARAM) -> (i32, i32) {
+    (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
+}
+
 /// Lo que hacen igual todas las ventanas que atienden al ratón.
 fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    let x = i32::from(lparam.0 as i16);
-    let y = i32::from((lparam.0 >> 16) as i16);
+    let (x, y) = position(lparam);
     Some(match message {
         WM_MOUSEMOVE => {
             let mut track = TRACKMOUSEEVENT {

@@ -3,13 +3,16 @@
 mod bar;
 mod blur;
 mod catalog;
+mod clock;
 mod corners;
 mod events;
 mod guard;
 mod icons;
+mod indicator;
 mod launcher;
 mod menu;
 mod modules;
+mod panel;
 mod render;
 mod shell;
 mod state;
@@ -45,6 +48,8 @@ pub const BAR_CLASS: PCWSTR = w!("BlazonBar");
 /// Piezas decorativas, que no atienden nada.
 pub const CORNER_CLASS: PCWSTR = w!("BlazonCorner");
 pub const LAUNCHER_CLASS: PCWSTR = w!("BlazonLauncher");
+pub const PANEL_CLASS: PCWSTR = w!("BlazonPanel");
+pub const INDICATOR_CLASS: PCWSTR = w!("BlazonIndicator");
 pub const CONTROLLER_CLASS: PCWSTR = w!("BlazonShell");
 
 fn main() {
@@ -100,7 +105,9 @@ fn run_shell() -> Result<()> {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         register(instance, BAR_CLASS, events::bar_proc)?;
         register(instance, CORNER_CLASS, events::corner_proc)?;
-        register(instance, LAUNCHER_CLASS, events::launcher_proc)?;
+        register(instance, LAUNCHER_CLASS, events::popup_proc)?;
+        register(instance, PANEL_CLASS, events::popup_proc)?;
+        register(instance, INDICATOR_CLASS, events::popup_proc)?;
         register(instance, CONTROLLER_CLASS, events::controller_proc)?;
         // Invisible, pero de nivel superior: las ventanas que son solo de
         // mensajes no reciben los avisos que Windows difunde a todas.

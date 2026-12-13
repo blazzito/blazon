@@ -7,20 +7,21 @@ use windows::{
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGR, IWICImagingFactory,
-            WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-            WICDecodeMetadataCacheOnDemand,
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppPBGRA,
+            IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+            WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+            WICDecodeMetadataCacheOnDemand, WICRect,
         },
         System::{
-            Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+            Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IStream},
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         },
         UI::Shell::{DesktopWallpaper, IDesktopWallpaper},
     },
-    core::{HSTRING, PCWSTR, PWSTR, Result, w},
+    core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, Result, w},
 };
 
-use crate::signal::Signal;
+use crate::{apps::Icon, signal::Signal};
 
 const PERSONALIZE: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
 /// Lado de la miniatura de la que se saca el color.
@@ -69,9 +70,8 @@ pub fn wallpaper() -> Option<Wallpaper> {
 
 /// Miniatura de una imagen, deformada: solo interesan sus colores.
 pub fn sample(image: &Path) -> Result<Vec<Rgb>> {
-    let mut pixels = vec![0u8; (SAMPLE * SAMPLE * 4) as usize];
-    // SAFETY: COM está iniciado en este hilo y el búfer tiene el tamaño pedido.
-    unsafe {
+    // SAFETY: COM está iniciado en este hilo.
+    let pixels = unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let frame = factory
@@ -82,25 +82,74 @@ pub fn sample(image: &Path) -> Result<Vec<Rgb>> {
                 WICDecodeMetadataCacheOnDemand,
             )?
             .GetFrame(0)?;
-        let small = factory.CreateBitmapScaler()?;
-        small.Initialize(&frame, SAMPLE, SAMPLE, WICBitmapInterpolationModeFant)?;
-        let plain = factory.CreateFormatConverter()?;
-        plain.Initialize(
-            &small,
+        shrink(
+            &factory,
+            &frame.cast()?,
+            SAMPLE,
             &GUID_WICPixelFormat32bppBGR,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )?;
-        plain.CopyPixels(std::ptr::null(), SAMPLE * 4, &mut pixels)?;
-    }
+        )?
+    };
     Ok(pixels
         .as_chunks::<4>()
         .0
         .iter()
         .map(|&[b, g, r, _]| Rgb::from_bytes(r, g, b))
         .collect())
+}
+
+/// Parte central de una imagen, cuadrada.
+pub(crate) fn thumbnail(image: &IStream, side: u32) -> Result<Icon> {
+    // SAFETY: COM está iniciado en este hilo.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let frame = factory
+            .CreateDecoderFromStream(image, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
+            .GetFrame(0)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        let square = width.min(height) as i32;
+        let center = factory.CreateBitmapClipper()?;
+        center.Initialize(
+            &frame,
+            &WICRect {
+                X: (width as i32 - square) / 2,
+                Y: (height as i32 - square) / 2,
+                Width: square,
+                Height: square,
+            },
+        )?;
+        let format = GUID_WICPixelFormat32bppPBGRA;
+        let pixels = shrink(&factory, &center.cast()?, side, &format)?;
+        Ok(Icon { size: side, pixels })
+    }
+}
+
+/// # Safety
+/// `image` debe ser de `factory`.
+unsafe fn shrink(
+    factory: &IWICImagingFactory,
+    image: &IWICBitmapSource,
+    side: u32,
+    format: &GUID,
+) -> Result<Vec<u8>> {
+    let mut pixels = vec![0u8; (side * side * 4) as usize];
+    // SAFETY: El búfer tiene el tamaño pedido.
+    unsafe {
+        let small = factory.CreateBitmapScaler()?;
+        small.Initialize(image, side, side, WICBitmapInterpolationModeFant)?;
+        let plain = factory.CreateFormatConverter()?;
+        plain.Initialize(
+            &small,
+            format,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        plain.CopyPixels(std::ptr::null(), side * 4, &mut pixels)?;
+    }
+    Ok(pixels)
 }
 
 /// Avisa cuando cambia el fondo. El resto llega como mensajes de Windows.

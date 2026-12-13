@@ -1,12 +1,14 @@
 //! El shell: une configuración, servicios y barras.
 
-use std::{path::PathBuf, thread};
+use std::{collections::HashMap, path::PathBuf, thread};
 
 use anyhow::Result;
 use blazon_config::{CONFIG_FILE, Config, choose_theme, load_pins, save_pins, themes};
 use blazon_core::{Edge, Rect, until_next_minute};
 use blazon_win::{
-    appearance, apps, clipboard, desktops,
+    appearance, apps,
+    badges::Badges,
+    clipboard, desktops,
     hotkey::{Hotkey, Modifiers, WindowsKey},
     keys,
     monitors::{self, Monitor},
@@ -14,52 +16,52 @@ use blazon_win::{
     session::SessionAction,
     signal, taskbar,
     tasks::{self, Tasks},
+    tray::{Press, Tray, TrayIcon},
     volume::Volume,
 };
-use windows::{
-    Win32::{
-        Foundation::{HINSTANCE, HWND, POINT},
-        Globalization::{
-            ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
-            TIME_NOSECONDS,
-        },
-        System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-            SystemInformation::GetLocalTime,
-        },
-        UI::WindowsAndMessaging::{
-            ASFW_ANY, AllowSetForegroundWindow, GetCursorPos, PostQuitMessage, WHEEL_DELTA,
-        },
+use windows::Win32::{
+    Foundation::{HINSTANCE, HWND, POINT},
+    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    UI::Input::KeyboardAndMouse::{VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP},
+    UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, GetCursorPos, PostQuitMessage, WHEEL_DELTA,
     },
-    core::{HSTRING, PCWSTR},
 };
 
 use crate::{
     bar::Bar,
     blur::Blur,
     catalog::{Catalog, Choice, Found},
+    clock,
     corners::Corners,
-    events::{self, Button, Event, Source},
+    events::{
+        self, Button, Event, HOTKEY_LAUNCHER, HOTKEY_VOLUME_DOWN, HOTKEY_VOLUME_MUTE,
+        HOTKEY_VOLUME_UP, HOTKEY_WINDOWS_KEY, Source, VolumeKey,
+    },
+    indicator::Indicator,
     launcher::{Launcher, Outcome},
     log,
     menu::{self, Entry},
     modules::Action,
+    panel::{self, Kind, Panel, Target},
     render::Gpu,
     state::State,
     theme::Theme,
 };
 
-const VOLUME_STEP: i32 = 2;
 /// Filas que avanza el launcher con cada muesca de la rueda.
 const WHEEL_ROWS: i32 = 3;
 
-const HOTKEY_LAUNCHER: i32 = 1;
-const HOTKEY_WINDOWS_KEY: i32 = 2;
-
 pub struct Shell {
     launcher: Option<Launcher>,
+    panel: Option<Panel>,
+    indicator: Option<Indicator>,
+    tray: Option<Tray>,
+    badges: Badges,
     /// Falta dibujar lo último que ha pasado en el launcher.
     launcher_changed: bool,
+    /// Lo mismo, en el panel abierto.
+    panel_changed: bool,
     bars: Vec<Bar>,
     corners: Vec<Corners>,
     gpu: Gpu,
@@ -69,6 +71,7 @@ pub struct Shell {
     catalog: Catalog,
     hotkey: Option<Hotkey>,
     windows_key: Option<WindowsKey>,
+    volume_keys: Vec<Hotkey>,
     instance: HINSTANCE,
     controller: HWND,
     folder: PathBuf,
@@ -110,6 +113,9 @@ impl Shell {
             windows: Vec::new(),
             pins: load_pins(&folder).unwrap_or_else(apps::windows_pins),
             opened: Vec::new(),
+            badges: HashMap::new(),
+            overlays: HashMap::new(),
+            tray: Vec::new(),
             flashing: Vec::new(),
             config_error,
             shortcut_error: None,
@@ -118,7 +124,12 @@ impl Shell {
 
         let mut shell = Self {
             launcher: None,
+            panel: None,
+            indicator: None,
+            tray: None,
+            badges: Badges::watch(events::signal(Source::Badges)),
             launcher_changed: false,
+            panel_changed: false,
             bars: Vec::new(),
             corners: Vec::new(),
             gpu: Gpu::new(&config.style.font)?,
@@ -127,6 +138,7 @@ impl Shell {
             catalog: Catalog::new(),
             hotkey: None,
             windows_key: None,
+            volume_keys: Vec::new(),
             instance,
             controller,
             folder,
@@ -140,6 +152,7 @@ impl Shell {
         shell.update_clock();
         shell.update_hotkeys();
         shell.apply_config()?;
+        shell.take_tray();
 
         signal::watch_folder(&shell.folder, events::signal(Source::Config));
         desktops::watch(events::signal(Source::Desktops));
@@ -165,6 +178,12 @@ impl Shell {
             launcher.draw(&self.gpu, &self.state)?;
         }
         self.launcher_changed = false;
+        if (changed || self.panel_changed)
+            && let Some(panel) = &mut self.panel
+        {
+            panel.draw(&self.gpu, &self.state)?;
+        }
+        self.panel_changed = false;
         self.place_corners()?;
         self.gpu.present()
     }
@@ -185,6 +204,7 @@ impl Shell {
             }
             Event::ExplorerRestarted => {
                 self.apply_config()?;
+                self.take_tray();
                 false
             }
             Event::Windows => self.update_windows()?,
@@ -220,8 +240,54 @@ impl Shell {
                 }
                 false
             }
+            Event::Tray => {
+                self.state.tray = self.tray.as_ref().map(Tray::icons).unwrap_or_default();
+                self.panel_changed = true;
+                let overlays = self.tray.as_ref().map(Tray::overlays);
+                replace(&mut self.state.overlays, overlays.unwrap_or_default())
+            }
+            Event::Badges => replace(&mut self.state.badges, self.badges.get()),
             Event::Launcher => {
                 self.toggle_launcher(monitor_under_pointer)?;
+                false
+            }
+            Event::VolumeKey(key) => {
+                let step = self.config.volume.step;
+                if let Some(volume) = &self.volume {
+                    match key {
+                        VolumeKey::Up => volume.change(step),
+                        VolumeKey::Down => volume.change(-step),
+                        VolumeKey::Mute => volume.toggle_mute(),
+                    }
+                }
+                self.show_indicator()?;
+                false
+            }
+            Event::Panel => {
+                if let Some(panel) = &mut self.panel {
+                    panel.receive();
+                    self.panel_changed = true;
+                }
+                false
+            }
+            Event::Tick(hwnd) => {
+                if let Some(panel) = self.panel_at(hwnd) {
+                    panel.tick();
+                    self.panel_changed = true;
+                } else if self
+                    .indicator
+                    .as_ref()
+                    .is_some_and(|open| open.hwnd() == hwnd)
+                {
+                    self.indicator = None;
+                }
+                false
+            }
+            Event::Press(hwnd, x, y) => {
+                if let Some(panel) = self.panel_at(hwnd) {
+                    let outcome = panel.press(x, y);
+                    self.finish_panel(outcome);
+                }
                 false
             }
             Event::Text(letter) => {
@@ -235,12 +301,17 @@ impl Shell {
                 if let Some(launcher) = &mut self.launcher {
                     let outcome = launcher.key(&self.catalog, key);
                     self.finish(outcome);
+                } else if let Some(panel) = &mut self.panel {
+                    let outcome = panel.key(key);
+                    self.finish_panel(outcome);
                 }
                 false
             }
             Event::Dismiss(hwnd) => {
                 if self.launcher_at(hwnd).is_some() {
                     self.close_launcher();
+                } else if self.panel_at(hwnd).is_some() {
+                    self.close_panel();
                 }
                 false
             }
@@ -259,13 +330,19 @@ impl Shell {
             Event::Pointer(hwnd, x, y) => {
                 if let Some(launcher) = self.launcher_at(hwnd) {
                     self.launcher_changed |= launcher.pointer(x, y);
+                } else if let Some(panel) = self.panel_at(hwnd) {
+                    if let Some(outcome) = panel.pointer(Some((x, y))) {
+                        self.finish_panel(outcome);
+                    }
                 } else if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.pointer(&self.gpu, &self.state, Some((x, y)))?;
                 }
                 false
             }
             Event::PointerLeft(hwnd) => {
-                if let Some(bar) = find(&mut self.bars, hwnd) {
+                if let Some(panel) = self.panel_at(hwnd) {
+                    self.panel_changed |= panel.pointer(None).is_some();
+                } else if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.pointer(&self.gpu, &self.state, None)?;
                     if bar.autohides() {
                         events::schedule_hide(hwnd);
@@ -286,16 +363,27 @@ impl Shell {
                 }
                 false
             }
+            Event::Click(hwnd, button, x, y) if self.panel_at(hwnd).is_some() => {
+                self.click_panel(button, x, y);
+                false
+            }
             Event::Click(hwnd, button, x, y) => {
                 let bar = find(&mut self.bars, hwnd);
                 let action = bar.and_then(|bar| bar.action_at(x, y)).cloned();
                 if (button, &action) != (Button::Left, &Some(Action::Launcher)) {
                     self.close_launcher();
                 }
+                // Pulsar lo que lo abrió lo cierra, y lo demás lo cambia.
+                let open = self.panel.as_ref().map(Panel::kind);
+                self.close_panel();
+                let wanted = action.as_ref().and_then(panel_of);
+                if button == Button::Left && wanted.is_some() && wanted == open {
+                    return Ok(false);
+                }
                 self.click(hwnd, button, action)?
             }
             Event::Wheel(hwnd, delta) => {
-                self.wheel(hwnd, delta);
+                self.wheel(hwnd, delta)?;
                 false
             }
         })
@@ -311,19 +399,22 @@ impl Shell {
                 }
                 Action::Desktop(index) => desktops::switch_to(index),
                 Action::App(app) => self.use_app(hwnd, &app),
-                Action::Tray => keys::hidden_icons(),
-                Action::Network => keys::quick_settings(),
-                Action::Volume => {
-                    if let Some(volume) = &self.volume {
-                        volume.toggle_mute();
-                    }
+                // Con la barra de Windows a la vista, la bandeja es la suya.
+                Action::Tray if self.tray.is_none() => keys::hidden_icons(),
+                Action::Tray | Action::Network | Action::Volume | Action::Clock => {
+                    self.open_panel(hwnd, &action)?;
                 }
-                Action::Clock => keys::notifications(),
                 Action::Session => session_menu(hwnd),
                 Action::EditConfig => self.edit_config(),
             },
             (Button::Middle, Some(Action::App(app))) => launch(app),
             (Button::Middle, Some(Action::Launcher)) => keys::start_menu(),
+            (Button::Middle, Some(Action::Volume)) => {
+                if let Some(volume) = &self.volume {
+                    volume.toggle_mute();
+                }
+                self.show_indicator()?;
+            }
             (Button::Right, Some(Action::App(app))) => return Ok(self.app_menu(hwnd, &app)),
             (Button::Right, Some(Action::Network)) => launch("ms-settings:network".into()),
             (Button::Right, Some(Action::Volume)) => launch("ms-settings:sound".into()),
@@ -332,6 +423,109 @@ impl Shell {
             (Button::Left | Button::Middle, _) => {}
         }
         Ok(false)
+    }
+
+    fn panel_at(&mut self, hwnd: HWND) -> Option<&mut Panel> {
+        self.panel.as_mut().filter(|open| open.hwnd() == hwnd)
+    }
+
+    /// Junto al elemento de la barra que lo pide.
+    fn open_panel(&mut self, bar: HWND, action: &Action) -> Result<()> {
+        let bar = self.bars.iter().find(|open| open.hwnd() == bar);
+        let anchor = bar.and_then(|bar| bar.anchor(action));
+        if let (Some(anchor), Some(kind)) = (anchor, panel_of(action)) {
+            self.panel = Some(Panel::open(
+                &self.gpu,
+                self.blur.as_ref(),
+                self.instance,
+                self.config.launcher.clone(),
+                kind,
+                anchor,
+                &self.state,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn close_panel(&mut self) {
+        if let Some(panel) = self.panel.take() {
+            panel.close();
+        }
+    }
+
+    fn click_panel(&mut self, button: Button, x: i32, y: i32) {
+        let Some(panel) = &mut self.panel else { return };
+        let press = match button {
+            Button::Left => {
+                let outcome = panel.click(x, y);
+                return self.finish_panel(outcome);
+            }
+            Button::Middle => Press::Middle,
+            Button::Right => Press::Right,
+        };
+        if let Some(icon) = panel.tray_at(x, y) {
+            press_icon(icon, press);
+        }
+    }
+
+    fn finish_panel(&mut self, outcome: panel::Outcome) {
+        self.panel_changed = true;
+        let command = match outcome {
+            panel::Outcome::Stay => return,
+            panel::Outcome::Close => return self.close_panel(),
+            panel::Outcome::Tray(icon) => return press_icon(&icon, Press::Left),
+            panel::Outcome::Run(command) => command,
+        };
+        match command {
+            panel::Command::Level(Target::Master, percent) => {
+                if let Some(volume) = &self.volume {
+                    volume.set(percent);
+                }
+            }
+            panel::Command::Mute(Target::Master) => {
+                if let Some(volume) = &self.volume {
+                    volume.toggle_mute();
+                }
+            }
+            panel::Command::Open(target) => {
+                self.close_panel();
+                launch(target.into());
+            }
+            panel::Command::Notifications => {
+                self.close_panel();
+                keys::notifications();
+            }
+            other => {
+                if let Some(panel) = &mut self.panel {
+                    panel.run(other);
+                }
+            }
+        }
+    }
+
+    /// Enseña el volumen en el monitor del puntero, salvo que ya se vea en el
+    /// panel de sonido.
+    fn show_indicator(&mut self) -> Result<()> {
+        let seen = self.panel.as_ref().map(Panel::kind) == Some(Kind::Sound);
+        let level = self.volume.as_ref().and_then(Volume::level);
+        let (Some(level), true, false) = (level, self.config.volume.indicator, seen) else {
+            return Ok(());
+        };
+        let monitor = self
+            .monitors
+            .iter()
+            .find(|monitor| monitor_under_pointer(monitor));
+        let Some(&monitor) = monitor.or(self.monitors.first()) else {
+            return Ok(());
+        };
+        if self.indicator.as_ref().map(Indicator::monitor) != Some(monitor) {
+            self.indicator = None;
+            self.indicator = Some(Indicator::new(&self.gpu, self.instance, monitor)?);
+        }
+        if let Some(indicator) = &self.indicator {
+            indicator.show(&self.gpu, &self.state, level)?;
+        }
+        Ok(())
     }
 
     fn launcher_at(&mut self, hwnd: HWND) -> Option<&mut Launcher> {
@@ -344,6 +538,7 @@ impl Shell {
             self.close_launcher();
             return Ok(());
         }
+        self.close_panel();
         let monitor = self.monitors.iter().find(|monitor| wanted(monitor));
         if let Some(&monitor) = monitor.or(self.monitors.first()) {
             self.catalog
@@ -414,6 +609,7 @@ impl Shell {
         // Primero se sueltan los anteriores, que pueden ser los mismos.
         self.hotkey = None;
         self.windows_key = None;
+        self.volume_keys.clear();
         self.state.shortcut_error = None;
         if let Some(shortcut) = self.config.launcher.shortcut {
             let modifiers = Modifiers {
@@ -430,6 +626,23 @@ impl Shell {
                     self.state.shortcut_error = Some(text.into());
                 })
                 .ok();
+        }
+        if self.config.volume.keys {
+            let keys = [
+                (HOTKEY_VOLUME_UP, VK_VOLUME_UP),
+                (HOTKEY_VOLUME_DOWN, VK_VOLUME_DOWN),
+                (HOTKEY_VOLUME_MUTE, VK_VOLUME_MUTE),
+            ];
+            for (id, key) in keys {
+                match Hotkey::repeating(self.controller, id, key.0) {
+                    Ok(hotkey) => self.volume_keys.push(hotkey),
+                    Err(error) => {
+                        log(&format!("teclas de volumen: {error}"));
+                        let text = "Las teclas de volumen ya las usa otro programa";
+                        self.state.shortcut_error = Some(text.into());
+                    }
+                }
+            }
         }
         if self.config.launcher.windows_key {
             self.windows_key = WindowsKey::new(self.controller, HOTKEY_WINDOWS_KEY)
@@ -460,24 +673,31 @@ impl Shell {
         }
     }
 
-    fn wheel(&mut self, hwnd: HWND, delta: i32) {
+    fn wheel(&mut self, hwnd: HWND, delta: i32) -> Result<()> {
         self.wheel += delta;
         let notches = self.wheel / WHEEL_DELTA as i32;
         if notches == 0 {
-            return;
+            return Ok(());
         }
         self.wheel %= WHEEL_DELTA as i32;
         if let Some(launcher) = self.launcher_at(hwnd) {
             launcher.scroll(-notches * WHEEL_ROWS);
             self.launcher_changed = true;
-            return;
+            return Ok(());
+        }
+        let step = self.config.volume.step;
+        if let Some(panel) = self.panel_at(hwnd) {
+            let outcome = panel.wheel(notches, step);
+            self.finish_panel(outcome);
+            return Ok(());
         }
         let action = find(&mut self.bars, hwnd).and_then(|bar| bar.hovered().cloned());
         match action {
             Some(Action::Volume) => {
                 if let Some(volume) = &self.volume {
-                    volume.change(notches * VOLUME_STEP);
+                    volume.change(notches * step);
                 }
+                self.show_indicator()?;
             }
             Some(Action::Desktop(_)) => {
                 let current = self.state.desktops.current as i32;
@@ -485,6 +705,7 @@ impl Shell {
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Devuelve si cambió la lista de fijadas.
@@ -604,16 +825,16 @@ impl Shell {
     }
 
     fn update_clock(&mut self) -> bool {
-        let clock = &self.config.clock;
-        // SAFETY: Sin parámetros.
-        let now = unsafe { GetLocalTime() };
+        let formats = &self.config.clock;
+        let now = clock::now();
         // Solo se despierta cada segundo si el formato los muestra.
-        events::schedule_clock(if clock.time.contains('s') {
+        events::schedule_clock(if formats.time.contains('s') {
             1020 - u32::from(now.wMilliseconds)
         } else {
             until_next_minute(now.wSecond, now.wMilliseconds)
         });
-        let (time, date) = (format_time(&clock.time), format_date(&clock.date));
+        let time = clock::format_time(&formats.time);
+        let date = clock::format_date(&formats.date, clock::today());
         let time_changed = replace(&mut self.state.time, time);
         let date_changed = replace(&mut self.state.date, date);
         time_changed || date_changed
@@ -659,12 +880,16 @@ impl Shell {
                 self.state.config_error = None;
                 if config != self.config {
                     self.close_launcher();
+                    self.close_panel();
                     self.config = config;
                     self.update_hotkeys();
                     self.gpu.set_font(&self.config.style.font);
                     self.update_clock();
                     self.update_palette()?;
                     self.apply_config()?;
+                    if self.tray.is_some() != self.replaces_taskbar() {
+                        self.take_tray();
+                    }
                 }
             }
             Err(error) => {
@@ -677,16 +902,28 @@ impl Shell {
     }
 
     fn apply_config(&mut self) -> Result<()> {
-        if !self.config.hide_windows_taskbar || self.config.bars.is_empty() {
+        if !self.replaces_taskbar() {
             taskbar::restore();
         }
         self.rebuild()
     }
 
+    /// Empieza a recibir los iconos de la bandeja, o de nuevo si Explorer ha
+    /// reiniciado. Solo si la barra de Windows no se ve.
+    fn take_tray(&mut self) {
+        self.tray = None;
+        if self.replaces_taskbar() {
+            self.tray = Tray::new(events::signal(Source::Tray));
+        }
+    }
+
+    /// Sin barras propias no se deja al usuario sin ninguna.
+    fn replaces_taskbar(&self) -> bool {
+        self.config.hide_windows_taskbar && !self.config.bars.is_empty()
+    }
+
     fn hide_taskbar(&self) {
-        // Sin barras propias no se deja al usuario sin ninguna.
-        if self.config.hide_windows_taskbar
-            && !self.config.bars.is_empty()
+        if self.replaces_taskbar()
             && let Err(error) = taskbar::hide()
         {
             log(&format!("no se oculta la barra de Windows: {error}"));
@@ -695,6 +932,9 @@ impl Shell {
 
     /// Crea todas las barras de nuevo, según la configuración y los monitores.
     fn rebuild(&mut self) -> Result<()> {
+        // Estaban colocados según las barras de antes.
+        self.close_panel();
+        self.indicator = None;
         self.bars.clear();
         self.corners.clear();
         if !appearance::has_transparency() {
@@ -778,6 +1018,8 @@ impl Shell {
     /// que crear de nuevo el dispositivo y todo lo que depende de él.
     pub fn recover(&mut self) -> Result<()> {
         self.launcher = None;
+        self.panel = None;
+        self.indicator = None;
         self.bars.clear();
         self.corners.clear();
         self.gpu = Gpu::new(&self.config.style.font)?;
@@ -788,10 +1030,33 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         self.launcher = None;
+        self.panel = None;
+        self.indicator = None;
         // Primero se libera el espacio y luego vuelve la barra de Windows.
         self.bars.clear();
+        self.tray = None;
         taskbar::restore();
     }
+}
+
+const fn panel_of(action: &Action) -> Option<Kind> {
+    match action {
+        Action::Volume => Some(Kind::Sound),
+        Action::Network => Some(Kind::Connections),
+        Action::Clock => Some(Kind::Calendar),
+        Action::Tray => Some(Kind::Tray),
+        _ => None,
+    }
+}
+
+/// El programa abre su menú o su ventana, que se quedan con el foco.
+fn press_icon(icon: &TrayIcon, press: Press) {
+    let mut pointer = POINT::default();
+    // SAFETY: Estructura local.
+    unsafe {
+        let _ = GetCursorPos(&mut pointer);
+    }
+    icon.press(press, pointer.x, pointer.y);
 }
 
 fn session_menu(bar: HWND) {
@@ -876,44 +1141,4 @@ fn shorten(text: &str) -> String {
     }
     let start: String = text.chars().take(MAX - 1).collect();
     format!("{}…", start.trim_end())
-}
-
-/// Con el formato vacío, la hora regional sin segundos.
-fn format_time(format: &str) -> String {
-    let custom = HSTRING::from(format);
-    let (flags, picture) = if format.is_empty() {
-        (TIME_NOSECONDS, PCWSTR::null())
-    } else {
-        (TIME_FORMAT_FLAGS(0), PCWSTR(custom.as_ptr()))
-    };
-    let mut buffer = [0u16; 64];
-    // SAFETY: Búfer local; los nulos piden el idioma del usuario y la hora actual.
-    let length =
-        unsafe { GetTimeFormatEx(PCWSTR::null(), flags, None, picture, Some(&mut buffer)) };
-    text(&buffer, length)
-}
-
-/// Con el formato vacío, ninguna fecha.
-fn format_date(format: &str) -> String {
-    if format.is_empty() {
-        return String::new();
-    }
-    let mut buffer = [0u16; 128];
-    // SAFETY: Igual que en `format_time`.
-    let length = unsafe {
-        GetDateFormatEx(
-            PCWSTR::null(),
-            ENUM_DATE_FORMATS_FLAGS(0),
-            None,
-            &HSTRING::from(format),
-            Some(&mut buffer),
-            PCWSTR::null(),
-        )
-    };
-    text(&buffer, length)
-}
-
-/// `length` incluye el cero final, y es cero si hubo un error.
-fn text(buffer: &[u16], length: i32) -> String {
-    String::from_utf16_lossy(&buffer[..(length.max(1) - 1) as usize])
 }

@@ -3,17 +3,23 @@
 pub mod appbar;
 pub mod appearance;
 pub mod apps;
+pub mod badges;
 pub mod clipboard;
 pub mod desktops;
 pub mod hotkey;
 pub mod keys;
+pub mod media;
+pub mod mixer;
 pub mod monitors;
 pub mod network;
 pub mod session;
 pub mod signal;
+pub mod system;
 pub mod taskbar;
 pub mod tasks;
+pub mod tray;
 pub mod volume;
+pub mod wireless;
 
 use std::path::PathBuf;
 

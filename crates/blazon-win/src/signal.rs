@@ -55,6 +55,14 @@ impl Signal {
 
 /// Avisa cuando se escribe o renombra un archivo de `folder` o sus subcarpetas.
 pub fn watch_folder(folder: &Path, signal: Signal) {
+    on_folder_change(folder, move || {
+        signal.send();
+        true
+    });
+}
+
+/// Llama a `changed` desde otro hilo con cada cambio, hasta que devuelva `false`.
+pub(crate) fn on_folder_change(folder: &Path, changed: impl Fn() -> bool + Send + 'static) {
     let folder = HSTRING::from(folder.as_os_str());
     thread::spawn(move || {
         // SAFETY: El identificador vive lo que el hilo, es decir, el proceso.
@@ -67,8 +75,7 @@ pub fn watch_folder(folder: &Path, signal: Signal) {
                 return;
             };
             while WaitForSingleObject(changes, INFINITE) == WAIT_OBJECT_0 {
-                signal.send();
-                if FindNextChangeNotification(changes).is_err() {
+                if !changed() || FindNextChangeNotification(changes).is_err() {
                     return;
                 }
             }

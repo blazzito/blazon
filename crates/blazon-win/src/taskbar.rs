@@ -13,7 +13,7 @@ use windows::{
         UI::{
             Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
             WindowsAndMessaging::{
-                FindWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA,
+                FindWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, LWA_ALPHA,
                 SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
             },
         },
@@ -90,11 +90,26 @@ fn windows() -> Vec<HWND> {
         let mut previous = None;
         // SAFETY: Búsqueda de solo lectura con nombres estáticos.
         while let Ok(bar) = unsafe { FindWindowExW(None, previous, class, None) } {
-            found.push(bar);
+            if !is_ours(bar) {
+                found.push(bar);
+            }
             previous = Some(bar);
         }
     }
     found
+}
+
+/// La barra principal de Explorer.
+pub(crate) fn explorer_bar() -> Option<HWND> {
+    windows().first().copied()
+}
+
+/// `tray` crea una ventana con la misma clase.
+fn is_ours(bar: HWND) -> bool {
+    let mut process = 0;
+    // SAFETY: Consulta de solo lectura.
+    unsafe { GetWindowThreadProcessId(bar, Some(&mut process)) };
+    process == std::process::id()
 }
 
 fn autohides() -> bool {

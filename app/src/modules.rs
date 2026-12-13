@@ -2,9 +2,9 @@
 //! saber en qué borde está la barra ni cómo se dibujan.
 
 use blazon_config::Module;
-use blazon_win::network::Network;
+use blazon_win::{network::Network, volume::Level};
 
-use crate::state::{Scope, State};
+use crate::state::{Mark, Scope, State};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -24,6 +24,7 @@ pub enum Content {
         app: String,
         windows: usize,
         flashing: bool,
+        mark: Option<Mark>,
     },
     /// Un escritorio virtual.
     Dot,
@@ -50,7 +51,7 @@ pub fn items(module: Module, state: &State, scope: Scope) -> Vec<Item> {
         Module::Tasks => tasks(state, scope),
         Module::Tray => vec![glyph('\u{E70E}', Action::Tray)],
         Module::Network => vec![glyph(network_glyph(state.network), Action::Network)],
-        Module::Volume => vec![glyph(volume_glyph(state), Action::Volume)],
+        Module::Volume => vec![glyph(volume_glyph(state.volume), Action::Volume)],
         Module::Clock => vec![Item {
             content: Content::Clock,
             action: Action::Clock,
@@ -88,6 +89,7 @@ fn tasks(state: &State, scope: Scope) -> Vec<Item> {
             content: Content::App {
                 app: tile.app.to_owned(),
                 windows: tile.windows.len(),
+                mark: state.mark(&tile),
                 flashing: tile
                     .windows
                     .iter()
@@ -106,8 +108,8 @@ const fn network_glyph(network: Network) -> char {
     }
 }
 
-fn volume_glyph(state: &State) -> char {
-    match state.volume {
+pub fn volume_glyph(level: Option<Level>) -> char {
+    match level {
         None => '\u{E74F}',
         Some(level) if level.muted => '\u{E74F}',
         Some(level) => match level.percent {

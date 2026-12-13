@@ -390,7 +390,8 @@ impl Launcher {
     ) -> Result<()> {
         let palette = &state.palette;
         if selected {
-            painter.fill(area, self.px(8) as f32, palette.text, 0.10)?;
+            let stops = [(0.0, palette.accent, 0.24), (1.0, palette.accent, 0.06)];
+            painter.gradient_along(area, self.px(8) as f32, &stops)?;
         }
         let inset = (area.height() - self.px(ICON)) / 2;
         let left = area.left + self.px(10);

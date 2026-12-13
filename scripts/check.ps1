@@ -15,14 +15,24 @@ public static class BlazonCheck {
   [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, Each f, IntPtr p);
   [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MI info);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string c, string n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string n);
+  [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  // Blazon crea otra ventana de esta clase: interesa la de Explorer.
+  static IntPtr Bar() {
+    uint shell, owner; GetWindowThreadProcessId(GetShellWindow(), out shell);
+    var h = IntPtr.Zero;
+    while ((h = FindWindowEx(IntPtr.Zero, h, "Shell_TrayWnd", null)) != IntPtr.Zero) {
+      GetWindowThreadProcessId(h, out owner); if (owner == shell) return h; }
+    return h;
+  }
   [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
   public static string State() {
     var work = new List<string>();
     EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (m, dc, r, p) => {
       var i = new MI(); i.Size = Marshal.SizeOf(typeof(MI)); GetMonitorInfo(m, ref i);
       work.Add(i.Work.L + "," + i.Work.T + "-" + i.Work.Right + "," + i.Work.B); return true; }, IntPtr.Zero);
-    var hidden = (GetWindowLong(FindWindow("Shell_TrayWnd", null), -20) & 0x20) != 0;
+    var hidden = (GetWindowLong(Bar(), -20) & 0x20) != 0;
     return "barra de Windows " + (hidden ? "oculta" : "visible") + ", area util " + string.Join(" ; ", work);
   }
 }

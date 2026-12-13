@@ -21,13 +21,14 @@ use windows::{
             Direct2D::{
                 Common::{
                     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_PIXEL_FORMAT,
+                    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
                 },
                 D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
-                D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
+                D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
                 D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-                ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+                ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
             },
             Direct3D::D3D_DRIVER_TYPE_WARP,
             Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
@@ -60,10 +61,17 @@ pub enum Font {
     Strong,
     Small,
     Symbols,
-    // Los del launcher, alineados a la izquierda.
+    Badge,
+    /// Número del indicador de volumen.
+    Huge,
+    // Alineados a la izquierda, con puntos suspensivos si no caben.
     Input,
     Row,
     Hint,
+    /// Título de una tarjeta.
+    Heading,
+    /// Porcentaje de un control.
+    Number,
 }
 
 impl Font {
@@ -71,22 +79,30 @@ impl Font {
         match self {
             Self::Strong => 13.0,
             Self::Small => 11.0,
+            Self::Badge => 10.0,
             Self::Symbols => 16.0,
             Self::Input => 18.0,
             Self::Row => 14.0,
-            Self::Hint => 12.0,
+            Self::Hint | Self::Heading => 12.0,
+            Self::Number => 15.0,
+            Self::Huge => 30.0,
         }
     }
 
     const fn weight(self) -> DWRITE_FONT_WEIGHT {
         match self {
-            Self::Strong => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            Self::Strong | Self::Badge | Self::Huge | Self::Heading | Self::Number => {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            }
             _ => DWRITE_FONT_WEIGHT_NORMAL,
         }
     }
 
     const fn is_leading(self) -> bool {
-        matches!(self, Self::Input | Self::Row | Self::Hint)
+        matches!(
+            self,
+            Self::Input | Self::Row | Self::Hint | Self::Heading | Self::Number
+        )
     }
 }
 
@@ -302,6 +318,65 @@ impl Painter<'_> {
         Ok(())
     }
 
+    /// Como [`Painter::fill`], de arriba abajo entre varios colores. Cada parada
+    /// es posición de 0 a 1, color y opacidad.
+    pub fn gradient(&self, area: Rect, radius: f32, stops: &[(f32, Rgb, f32)]) -> Result<()> {
+        let end = Vector2 {
+            X: area.left as f32,
+            Y: area.bottom as f32,
+        };
+        self.blend(area, radius, stops, end)
+    }
+
+    /// De izquierda a derecha.
+    pub fn gradient_along(&self, area: Rect, radius: f32, stops: &[(f32, Rgb, f32)]) -> Result<()> {
+        let end = Vector2 {
+            X: area.right as f32,
+            Y: area.top as f32,
+        };
+        self.blend(area, radius, stops, end)
+    }
+
+    fn blend(
+        &self,
+        area: Rect,
+        radius: f32,
+        stops: &[(f32, Rgb, f32)],
+        end: Vector2,
+    ) -> Result<()> {
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(position, Rgb { r, g, b }, a)| D2D1_GRADIENT_STOP {
+                position,
+                color: D2D1_COLOR_F { r, g, b, a },
+            })
+            .collect();
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                X: area.left as f32,
+                Y: area.top as f32,
+            },
+            endPoint: end,
+        };
+        let shape = D2D1_ROUNDED_RECT {
+            rect: rect_f(area),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: Igual que en `fill`; las paradas se copian.
+        unsafe {
+            let target: &ID2D1RenderTarget = &self.context;
+            let stops = target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let brush = target.CreateLinearGradientBrush(&ends, None, &stops)?;
+            target.FillRoundedRectangle(&shape, &brush);
+        }
+        Ok(())
+    }
+
     /// Lo que queda fuera de un círculo, hasta el doble de su radio.
     pub fn outside_arc(
         &self,
@@ -397,11 +472,22 @@ impl Painter<'_> {
             // Símbolo genérico de aplicación.
             Lookup::Missing => return self.glyph('\u{ECAA}', area, fallback),
         };
+        self.bitmap(&icon, area);
+        Ok(())
+    }
+
+    /// Para imágenes pequeñas que cambian a menudo: no se guardan.
+    pub fn image(&self, image: &apps::Icon, area: Rect) -> Result<()> {
+        self.bitmap(&self.upload(image)?, area);
+        Ok(())
+    }
+
+    fn bitmap(&self, bitmap: &ID2D1Bitmap1, area: Rect) {
         let target = rect_f(area);
         // SAFETY: Igual que en `fill`.
         unsafe {
             self.context.DrawBitmap(
-                &icon,
+                bitmap,
                 Some(&target),
                 1.0,
                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -409,7 +495,6 @@ impl Painter<'_> {
                 None,
             );
         }
-        Ok(())
     }
 
     pub fn label(

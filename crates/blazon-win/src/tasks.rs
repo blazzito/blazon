@@ -5,13 +5,14 @@ use std::{collections::HashMap, mem::size_of, path::Path};
 use blazon_core::Rect;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
                 GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
             },
         },
+        Storage::Packaging::Appx::GetApplicationUserModelId,
         System::Threading::{
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -89,7 +90,12 @@ impl Tasks {
     }
 
     fn identify(&mut self, hwnd: HWND) -> Option<String> {
-        if let Some(aumid) = window_aumid(hwnd) {
+        let process = Process::of(hwnd);
+        let aumids = [
+            window_aumid(hwnd),
+            process.as_ref().and_then(Process::aumid),
+        ];
+        for aumid in aumids.into_iter().flatten() {
             let known = self
                 .installed
                 .entry(aumid)
@@ -98,13 +104,15 @@ impl Tasks {
                 return known.clone();
             }
         }
-        let path = process_path(hwnd)?;
-        let name = Path::new(&path).file_name()?.to_ascii_lowercase();
-        if name == "explorer.exe" {
-            return Some(apps::EXPLORER.to_owned());
-        }
-        Some(path)
+        process?.app()
     }
+}
+
+/// Identidad abrible de un proceso.
+pub fn app_of(pid: u32) -> Option<String> {
+    let process = Process::open(pid)?;
+    let aumid = process.aumid().and_then(|aumid| apps::installed(&aumid));
+    aumid.or_else(|| process.app())
 }
 
 /// Trae la ventana al frente, restaurándola si hace falta.
@@ -199,22 +207,68 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     apps::aumid(&store)
 }
 
-fn process_path(hwnd: HWND) -> Option<String> {
-    let mut pid = 0;
-    let mut buffer = [0u16; 1024];
-    let mut length = buffer.len() as u32;
-    // SAFETY: El identificador del proceso se cierra antes de salir.
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let read = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        );
-        let _ = CloseHandle(process);
-        read.ok()?;
+struct Process(HANDLE);
+
+impl Process {
+    fn of(hwnd: HWND) -> Option<Self> {
+        let mut pid = 0;
+        // SAFETY: Consulta de solo lectura.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        Self::open(pid)
     }
-    Some(String::from_utf16_lossy(&buffer[..length as usize]))
+
+    fn open(pid: u32) -> Option<Self> {
+        // SAFETY: El identificador se cierra al soltarlo.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .ok()
+            .map(Self)
+    }
+
+    /// Su ejecutable, o el Explorador, que no se abre por su ruta.
+    fn app(&self) -> Option<String> {
+        let path = self.path()?;
+        let name = Path::new(&path).file_name()?;
+        if name.eq_ignore_ascii_case("explorer.exe") {
+            return Some(apps::EXPLORER.to_owned());
+        }
+        Some(path)
+    }
+
+    /// Solo la tienen las aplicaciones empaquetadas, como las de la Tienda.
+    fn aumid(&self) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let mut length = buffer.len() as u32;
+        // SAFETY: Búfer local, con su tamaño.
+        let read = unsafe {
+            GetApplicationUserModelId(self.0, &mut length, Some(PWSTR(buffer.as_mut_ptr())))
+        };
+        // `length` incluye el cero final.
+        read.is_ok()
+            .then(|| String::from_utf16_lossy(&buffer[..length.saturating_sub(1) as usize]))
+    }
+
+    fn path(&self) -> Option<String> {
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        // SAFETY: Búfer local, con su tamaño.
+        unsafe {
+            QueryFullProcessImageNameW(
+                self.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+            .ok()?;
+        }
+        Some(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: Lo abrió `open`.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }

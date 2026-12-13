@@ -19,8 +19,9 @@ use crate::{
     events::WM_APPBAR,
     log,
     modules::{self, Action, Content, Item},
+    panel::Anchor,
     render::{Canvas, Font, Gpu, Painter},
-    state::{Scope, State},
+    state::{Mark, Scope, State},
     window::Window,
 };
 
@@ -226,6 +227,22 @@ impl Bar {
         self.index_at(x, y).map(|index| &self.items[index].0.action)
     }
 
+    /// Dónde está en la pantalla el elemento que hace `action`.
+    pub fn anchor(&self, action: &Action) -> Option<Anchor> {
+        let (_, area) = self.items.iter().find(|(item, _)| item.action == *action)?;
+        Some(Anchor {
+            edge: self.edge(),
+            bar: self.rect,
+            item: Rect {
+                left: self.rect.left + area.left,
+                top: self.rect.top + area.top,
+                right: self.rect.left + area.right,
+                bottom: self.rect.top + area.bottom,
+            },
+            monitor: self.monitor,
+        })
+    }
+
     /// Acción del elemento bajo el puntero.
     pub fn hovered(&self) -> Option<&Action> {
         self.hover.map(|index| &self.items[index].0.action)
@@ -352,7 +369,7 @@ impl Bar {
                 self.opacity(),
             )?;
             for (index, (item, area)) in self.items.iter().enumerate() {
-                self.draw_item(painter, state, item, *area, self.hover == Some(index))?;
+                self.draw_item(gpu, painter, state, item, *area, self.hover == Some(index))?;
             }
             Ok(())
         })
@@ -360,6 +377,7 @@ impl Bar {
 
     fn draw_item(
         &self,
+        gpu: &Gpu,
         painter: &Painter,
         state: &State,
         item: &Item,
@@ -401,9 +419,14 @@ impl Bar {
                 app,
                 windows,
                 flashing,
+                mark,
             } => {
                 let side = self.px(self.config.size / 2);
-                painter.icon(app, centered(area, side, side, false), palette.text)?;
+                let picture = centered(area, side, side, false);
+                painter.icon(app, picture, palette.text)?;
+                if let Some(mark) = mark {
+                    self.draw_mark(gpu, painter, state, mark, picture)?;
+                }
                 if *windows == 0 {
                     return Ok(());
                 }
@@ -419,6 +442,42 @@ impl Bar {
                 });
                 let mark = self.marker(area, length);
                 painter.fill(mark, self.px(3) as f32 / 2.0, color, opacity)
+            }
+        }
+    }
+
+    /// El aviso, sobre la esquina superior derecha del icono.
+    fn draw_mark(
+        &self,
+        gpu: &Gpu,
+        painter: &Painter,
+        state: &State,
+        mark: &Mark,
+        icon: Rect,
+    ) -> Result<()> {
+        let palette = &state.palette;
+        let corner = (icon.right + self.px(4), icon.top - self.px(5));
+        let place = |width: i32, height: i32| Rect {
+            left: corner.0 - width,
+            top: corner.1,
+            right: corner.0,
+            bottom: corner.1 + height,
+        };
+        match mark {
+            Mark::Image(image) => {
+                let side = self.px(16);
+                painter.image(image, place(side, side))
+            }
+            Mark::Text(text) if text.is_empty() => {
+                let side = self.px(9);
+                painter.fill(place(side, side), side as f32 / 2.0, palette.attention, 1.0)
+            }
+            Mark::Text(text) => {
+                let height = self.px(15);
+                let width = gpu.measure(text, Font::Badge, self.scale()).0.ceil() as i32;
+                let area = place((width + self.px(8)).max(height), height);
+                painter.fill(area, height as f32 / 2.0, palette.attention, 1.0)?;
+                painter.label(text, Font::Badge, area, palette.on_attention(), 1.0)
             }
         }
     }

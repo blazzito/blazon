@@ -37,7 +37,7 @@ tint = 0.7
 # windows_key = false
 # width = 640
 # rows = 8                # resultados a la vista
-# radius = 16
+# radius = 16             # este y los dos siguientes valen también para los paneles
 # opacity = 0.85
 # blur = true
 
@@ -45,6 +45,13 @@ tint = 0.7
 # [launcher.commands]
 # "Mis proyectos" = 'D:\Proyectos'
 # "Terminal aquí" = 'wt.exe -d D:\Proyectos'
+
+# [volume]
+# step = 2                # puntos por cada muesca de la rueda
+# indicator = true        # muestra el nivel al cambiarlo desde Blazon
+# Atender las teclas de volumen en lugar de Windows. Solo puede hacerlo un
+# programa a la vez.
+# keys = false
 
 # [style]
 # font = "Segoe UI Variable Text"
