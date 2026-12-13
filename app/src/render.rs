@@ -40,13 +40,13 @@ use windows::{
                 IDCompositionTarget, IDCompositionVisual2,
             },
             DirectWrite::{
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
-                IDWriteTextFormat, IDWriteTextLayout,
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
             },
             Dxgi::{
                 Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM},
@@ -85,6 +85,8 @@ pub enum Font {
     // Con la letra de los números grandes.
     /// Hora de un widget sin caja.
     Banner,
+    /// Hora sobre un dibujo.
+    Poster,
     /// Hora dentro de un anillo.
     Dial,
     /// Número dentro de un indicador.
@@ -110,6 +112,7 @@ impl Font {
             Self::Note => 14.0,
             Self::Banner => 104.0,
             Self::Dial => 46.0,
+            Self::Poster => 72.0,
             Self::Reading => 24.0,
             Self::Name => 16.0,
             Self::Caption => 12.0,
@@ -135,7 +138,7 @@ impl Font {
     const fn is_display(self) -> bool {
         matches!(
             self,
-            Self::Time | Self::Huge | Self::Banner | Self::Dial | Self::Reading
+            Self::Time | Self::Huge | Self::Banner | Self::Poster | Self::Dial | Self::Reading
         )
     }
 }
@@ -146,7 +149,7 @@ pub struct Gpu {
     /// Familia del texto; los símbolos usan siempre la de Windows.
     font: HSTRING,
     /// Familia y grosor de los números grandes.
-    display: (HSTRING, DWRITE_FONT_WEIGHT),
+    display: (HSTRING, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE),
     formats: RefCell<HashMap<(Font, u32), IDWriteTextFormat>>,
     icons: Icons,
 }
@@ -417,16 +420,20 @@ impl Gpu {
         }
         // SAFETY: Las cadenas viven durante la llamada.
         let format = unsafe {
-            let (family, weight) = match font {
-                Font::Symbols => (w!("Segoe Fluent Icons"), font.weight()),
-                _ if font.is_display() => (PCWSTR(self.display.0.as_ptr()), self.display.1),
-                _ => (PCWSTR(self.font.as_ptr()), font.weight()),
+            let upright = DWRITE_FONT_STYLE_NORMAL;
+            let (family, weight, slant) = match font {
+                Font::Symbols => (w!("Segoe Fluent Icons"), font.weight(), upright),
+                _ if font.is_display() => {
+                    let (family, weight, slant) = &self.display;
+                    (PCWSTR(family.as_ptr()), *weight, *slant)
+                }
+                _ => (PCWSTR(self.font.as_ptr()), font.weight(), upright),
             };
             let format = self.write.CreateTextFormat(
                 family,
                 None,
                 weight,
-                DWRITE_FONT_STYLE_NORMAL,
+                slant,
                 DWRITE_FONT_STRETCH_NORMAL,
                 font.size() * scale,
                 w!(""),
@@ -723,10 +730,15 @@ impl Drop for Canvas {
     }
 }
 
-fn display(style: &Style) -> (HSTRING, DWRITE_FONT_WEIGHT) {
+fn display(style: &Style) -> (HSTRING, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
     (
         style.display.as_str().into(),
         DWRITE_FONT_WEIGHT(style.display_weight),
+        if style.display_italic {
+            DWRITE_FONT_STYLE_ITALIC
+        } else {
+            DWRITE_FONT_STYLE_NORMAL
+        },
     )
 }
 

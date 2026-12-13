@@ -229,6 +229,8 @@ impl Layout {
             | Row::Clock { .. }
             | Row::Digits { .. }
             | Row::Dial { .. }
+            | Row::Sun { .. }
+            | Row::Hands { .. }
             | Row::Arcs(_)
             | Row::Rings(_) => {}
         }
@@ -251,7 +253,12 @@ impl Layout {
                 painter,
                 style: &state.style,
                 text: state.palette.text,
+                back: state.palette.background,
                 tone: state.palette.tone(card.turn),
+                end: state
+                    .palette
+                    .second
+                    .unwrap_or_else(|| state.palette.tone(card.turn)),
                 hover: hover.map(|hit| hit.area),
                 scroll,
             };
@@ -352,7 +359,7 @@ fn height(row: &Row) -> i32 {
         Row::Note(_) => 32,
         Row::Clock { .. } => 108,
         Row::Digits { .. } => designs::DIGITS,
-        Row::Dial { .. } => designs::DIAL,
+        Row::Dial { .. } | Row::Sun { .. } | Row::Hands { .. } => designs::DIAL,
         Row::Arcs(_) => designs::ARCS,
         Row::Rings(_) => designs::RINGS,
         Row::Cover(_) => designs::COVER_ROW,
@@ -367,7 +374,11 @@ pub struct Look<'a> {
     pub painter: &'a Painter<'a>,
     pub style: &'a Style,
     pub text: Rgb,
+    /// Color del fondo del tema.
+    pub back: Rgb,
     pub tone: Rgb,
+    /// Donde acaban los degradados que empiezan en `tone`.
+    pub end: Rgb,
     hover: Option<Rect>,
     scroll: i32,
 }
@@ -514,6 +525,8 @@ impl Look<'_> {
             Row::Arcs(gauges) => self.arcs(gauges, area),
             Row::Rings(gauges) => self.rings(gauges, area),
             Row::Cover(media) => self.cover(media, area),
+            Row::Sun { time, date } => self.sun(time, date, area),
+            Row::Hands { hour, minute, date } => self.hands(*hour, *minute, date, area),
             Row::Memo {
                 text,
                 caret,
@@ -659,7 +672,11 @@ impl Look<'_> {
             let glow = filled.inset(-self.px(3));
             self.painter
                 .fill(glow, radius + self.px(3) as f32, self.tone, 0.14)?;
-            let end = self.tone.mix(WHITE, 0.3);
+            let end = if self.end == self.tone {
+                self.tone.mix(WHITE, 0.3)
+            } else {
+                self.end
+            };
             self.painter.gradient_along(
                 filled,
                 radius,
@@ -779,7 +796,11 @@ impl Look<'_> {
             right: bar.left + bar.width() * percent.min(100) as i32 / 100,
             ..bar
         };
-        let end = self.tone.mix(WHITE, 0.3);
+        let end = if self.end == self.tone {
+            self.tone.mix(WHITE, 0.3)
+        } else {
+            self.end
+        };
         self.painter
             .gradient_along(filled, radius, &[(0.0, self.tone, 1.0), (1.0, end, 1.0)])
     }

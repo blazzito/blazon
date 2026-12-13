@@ -32,6 +32,8 @@ use windows::Win32::{
 };
 use windows::core::w;
 
+use crate::menu;
+
 /// Avisos de Explorer a una barra (`ABN_*`).
 pub const WM_APPBAR: u32 = WM_APP;
 /// Avisos de otros hilos; `wParam` es uno de los códigos de [`signal`].
@@ -394,6 +396,9 @@ pub unsafe extern "system" fn bar_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = menu::message(message, lparam) {
+        return result;
+    }
     if let Some(result) = pointer_message(hwnd, message, wparam, lparam) {
         return result;
     }
@@ -434,6 +439,9 @@ pub unsafe extern "system" fn popup_proc(
         unsafe {
             let _ = ReleaseCapture();
         }
+    }
+    if let Some(result) = menu::message(message, lparam) {
+        return result;
     }
     if let Some(result) = pointer_message(hwnd, message, wparam, lparam) {
         return result;

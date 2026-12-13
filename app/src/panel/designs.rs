@@ -66,7 +66,11 @@ impl Look<'_> {
             right: left + width,
             ..above
         };
-        let colors = (self.text, self.text.mix(self.tone, 0.75));
+        let colors = if self.end == self.tone {
+            (self.text, self.text.mix(self.tone, 0.75))
+        } else {
+            (self.end, self.tone)
+        };
         self.painter
             .label_fading(number, Font::Banner, number_area, colors)?;
         if !rest.is_empty() {
@@ -111,7 +115,11 @@ impl Look<'_> {
                     thickness: length,
                     round: false,
                 },
-                if done { self.tone } else { self.text },
+                if done {
+                    (self.tone, self.end)
+                } else {
+                    (self.text, self.text)
+                },
                 if done { 0.95 } else { 0.28 },
             )?;
         }
@@ -139,6 +147,123 @@ impl Look<'_> {
             .label(date, Font::Strong, line(20), self.tone, 1.0)?;
         self.painter
             .label(rest, Font::Small, line(40), self.text, 0.7)
+    }
+
+    /// La hora sobre un sol que se deshace en franjas hacia el horizonte.
+    pub fn sun(&self, time: &str, date: &str, area: Rect) -> Result<()> {
+        // Dónde empieza y acaba cada hueco, de arriba abajo.
+        const GAPS: [(f32, f32); 5] = [
+            (0.50, 0.515),
+            (0.60, 0.625),
+            (0.70, 0.735),
+            (0.80, 0.845),
+            (0.90, 0.955),
+        ];
+        let visible = self.at(area);
+        let (x, y) = center(visible);
+        let radius = self.unit(100.0);
+        let top = self.end.mix(Rgb::from_bytes(0xFF, 0xD7, 0x5E), 0.85);
+        let shade = |at: f32| top.mix(self.tone, at);
+        let mut stops = vec![(0.0, shade(0.0), 0.95)];
+        for (from, to) in GAPS {
+            stops.extend([
+                (from, shade(from), 0.95),
+                (from, shade(from), 0.0),
+                (to, shade(to), 0.0),
+                (to, shade(to), 0.95),
+            ]);
+        }
+        stops.push((1.0, shade(1.0), 0.95));
+        self.painter
+            .disc((x, y - self.unit(12.0)), radius, &stops)?;
+
+        let (number, rest) = split_time(time);
+        let middle = y as i32 + self.px(6);
+        let clock = Rect {
+            top: middle - self.px(48),
+            bottom: middle + self.px(48),
+            ..visible
+        };
+        // Oscuro por detrás: el sol es casi tan claro como el texto.
+        let offset = self.px(3);
+        let behind = Rect {
+            left: clock.left + offset,
+            top: clock.top + offset,
+            right: clock.right + offset,
+            bottom: clock.bottom + offset,
+        };
+        self.painter
+            .label(number, Font::Poster, behind, self.back, 0.9)?;
+        self.painter
+            .label(number, Font::Poster, clock, self.text, 1.0)?;
+        let below = Rect {
+            top: visible.bottom - self.px(24),
+            ..visible
+        };
+        let line = if rest.is_empty() {
+            date.to_owned()
+        } else {
+            format!("{date}  ·  {rest}")
+        };
+        self.painter
+            .label(&spaced(&line), Font::Strong, below, self.end, 1.0)
+    }
+
+    /// Reloj de agujas, con marcas en lugar de números.
+    pub fn hands(&self, hour: u32, minute: u32, date: &str, area: Rect) -> Result<()> {
+        let visible = self.at(area);
+        let center = center(visible);
+        let radius = visible.height().min(visible.width()) as f32 / 2.0 - self.unit(3.0);
+        let at = |turn: f32, distance: f32| {
+            let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+            (center.0 + distance * sin, center.1 - distance * cos)
+        };
+        for (reach, width, opacity) in [(radius, 1.5, 0.9), (radius - self.unit(5.0), 0.8, 0.4)] {
+            self.painter
+                .ellipse(center, (reach, reach), self.unit(width), self.tone, opacity)?;
+        }
+        for mark in 0..60 {
+            let turn = mark as f32 / 60.0;
+            let (length, width, opacity) = match mark % 15 {
+                0 => (16.0, 2.4, 1.0),
+                _ if mark % 5 == 0 => (10.0, 1.4, 0.9),
+                _ => (4.0, 0.8, 0.4),
+            };
+            let outer = radius - self.unit(11.0);
+            let inner = outer - self.unit(length);
+            self.painter.line(
+                at(turn, inner),
+                at(turn, outer),
+                self.unit(width),
+                self.tone,
+                opacity,
+            )?;
+        }
+        let minutes = minute as f32 / 60.0;
+        let hours = (hour % 12) as f32 / 12.0 + minutes / 12.0;
+        let (aside, below) = date_spot(hours, minutes);
+        let (x, y) = (self.px(aside * 52), self.px(below * 42));
+        let label = Rect {
+            left: visible.left + x,
+            top: center.1 as i32 + y - self.px(10),
+            right: visible.right + x,
+            bottom: center.1 as i32 + y + self.px(10),
+        };
+        self.painter
+            .label(date, Font::Small, label, self.text, 0.8)?;
+
+        let tail = -self.unit(14.0);
+        for (turn, reach, width, color) in [
+            (hours, radius * 0.5, 4.2, self.text),
+            (minutes, radius * 0.76, 2.4, self.text),
+        ] {
+            let reach = at(turn, reach);
+            self.painter
+                .line(at(turn, tail), reach, self.unit(width), color, 1.0)?;
+        }
+        let hub = self.unit(4.5);
+        self.painter
+            .ellipse(center, (hub, hub), 0.0, self.tone, 1.0)
     }
 
     /// Un arco por dato, uno al lado del otro.
@@ -236,15 +361,18 @@ impl Look<'_> {
             round,
         };
         if !self.style.segments {
-            self.painter.arc(arc(0.0, 1.0, true), self.text, 0.16)?;
-            return self.painter.arc(arc(0.0, part, true), self.tone, 1.0);
+            let rest = (self.text, self.text);
+            self.painter.arc(arc(0.0, 1.0, true), rest, 0.16)?;
+            let colors = (self.tone, self.end);
+            return self.painter.arc(arc(0.0, part, true), colors, 1.0);
         }
         let lit = (part * segments as f32).round() as i32;
         for index in 0..segments {
             let from = index as f32 / segments as f32;
             let to = from + (1.0 - SEGMENT_GAP) / segments as f32;
             let opacity = if index < lit { 1.0 } else { 0.2 };
-            self.painter.arc(arc(from, to, false), self.tone, opacity)?;
+            self.painter
+                .arc(arc(from, to, false), (self.tone, self.tone), opacity)?;
         }
         Ok(())
     }
@@ -366,6 +494,24 @@ const fn center(area: Rect) -> (f32, f32) {
         (area.left + area.right) as f32 / 2.0,
         (area.top + area.bottom) as f32 / 2.0,
     )
+}
+
+/// Dónde poner la fecha del reloj de agujas, en pasos a la derecha y hacia
+/// abajo: el primer hueco que las agujas dejan libre.
+fn date_spot(hours: f32, minutes: f32) -> (i32, i32) {
+    let room = |spot: f32| {
+        let apart = |hand: f32| ((hand - spot + 1.5).rem_euclid(1.0) - 0.5).abs();
+        apart(hours).min(apart(minutes))
+    };
+    [
+        (0.5, (0, 1)),
+        (0.0, (0, -1)),
+        (0.25, (1, 0)),
+        (0.75, (-1, 0)),
+    ]
+    .into_iter()
+    .find(|(spot, _)| room(*spot) >= 0.124)
+    .map_or((0, 1), |(_, step)| step)
 }
 
 #[cfg(test)]

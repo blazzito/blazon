@@ -1,0 +1,26 @@
+# Negro y oro viejo, letra con serifa y líneas finas.
+[colors]
+mode = "dark"
+background = "#0e0d0b"
+text = "#f4ede0"
+accent = "#d3b277"
+second = "#f1dfb6"
+variety = 0.0
+
+[style]
+font = "Sitka Text"
+display = "Sitka Display"
+display_weight = 400
+bar_opacity = 0.9
+border = 0.45
+shadow = 0.6
+
+[launcher]
+opacity = 0.95
+radius = 4
+
+[widgets]
+frame = "rules"
+clock = "hands"
+media = "cover"
+system = "arcs"

@@ -36,6 +36,10 @@ pub enum ClockDesign {
     Digits,
     /// Un anillo que se llena con los minutos.
     Ring,
+    /// Sobre un sol a rayas.
+    Sun,
+    /// De agujas.
+    Hands,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -56,7 +60,7 @@ pub enum SystemDesign {
 }
 
 impl Design for ClockDesign {
-    const ALL: &'static [Self] = &[Self::Digits, Self::Ring];
+    const ALL: &'static [Self] = &[Self::Digits, Self::Ring, Self::Sun, Self::Hands];
 }
 
 impl Design for MediaDesign {

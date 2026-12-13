@@ -1,0 +1,28 @@
+# Neón de los ochenta: violeta y cian sobre una rejilla, con su sol a rayas.
+[colors]
+mode = "dark"
+background = "#120726"
+text = "#f3e9ff"
+accent = "#ff4fd8"
+second = "#31e1ff"
+variety = 0.0
+
+[style]
+font = "Bahnschrift"
+display = "Bahnschrift"
+display_weight = 700
+bar_opacity = 0.7
+border = 1.0
+glow = 1.0
+scanlines = 0.18
+
+[launcher]
+opacity = 0.9
+radius = 6
+
+[widgets]
+frame = "horizon"
+tilt = 0.0
+clock = "sun"
+media = "cover"
+system = "bars"

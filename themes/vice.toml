@@ -1,0 +1,27 @@
+# Atardecer en la costa: rosa, naranja y turquesa, con letras anchas inclinadas.
+[colors]
+mode = "dark"
+background = "#1a0f2e"
+text = "#fff1f7"
+accent = "#ff5fa8"
+second = "#ffb25b"
+variety = 0.0
+
+[style]
+font = "Segoe UI Variable Text"
+display = "Segoe UI Black"
+display_weight = 900
+display_italic = true
+bar_opacity = 0.8
+border = 0.8
+glow = 0.45
+shadow = 0.5
+
+[launcher]
+radius = 20
+
+[widgets]
+frame = "stripes"
+clock = "digits"
+media = "cover"
+system = "rings"

@@ -56,6 +56,10 @@ const THEMES: Library = Library {
     included: &[
         (DEFAULT_THEME, include_str!("../../../themes/blazzito.toml")),
         ("holograma", include_str!("../../../themes/holograma.toml")),
+        ("vice", include_str!("../../../themes/vice.toml")),
+        ("synthwave", include_str!("../../../themes/synthwave.toml")),
+        ("minimal", include_str!("../../../themes/minimal.toml")),
+        ("elegante", include_str!("../../../themes/elegante.toml")),
     ],
 };
 
@@ -70,6 +74,8 @@ pub struct Config {
     /// Cómo se ve.
     pub theme: String,
     pub hide_windows_taskbar: bool,
+    /// Qué se cambia en las ventanas de otros programas.
+    pub windows: WindowFrames,
     /// Lado de la barra principal, si no es el que dice el tema.
     pub position: Position,
     /// Radio de las esquinas redondeadas del área de trabajo.
@@ -84,6 +90,16 @@ pub struct Config {
     pub bars: Vec<Bar>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowFrames {
+    /// Borde, esquinas y barra de título.
+    Full,
+    /// Solo el borde y las esquinas.
+    Border,
+    None,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Colors {
@@ -95,6 +111,8 @@ pub struct Colors {
     pub background: Option<Hex>,
     pub text: Option<Hex>,
     pub accent: Option<Hex>,
+    /// Donde acaban los degradados.
+    pub second: Option<Hex>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -126,6 +144,7 @@ pub struct Style {
     /// Letra de los números grandes, y su grosor de 100 a 900.
     pub display: String,
     pub display_weight: i32,
+    pub display_italic: bool,
     /// Opacidad de las barras que no tengan la suya.
     pub bar_opacity: f32,
     /// Línea del color de acento alrededor de barras y paneles.
@@ -201,6 +220,12 @@ pub enum WidgetFrame {
     None,
     /// Luz que sale de una base.
     Projection,
+    /// Sobre un suelo de rejilla que se pierde en el horizonte.
+    Horizon,
+    /// Subrayado por tres franjas de color.
+    Stripes,
+    /// Entre dos líneas finas.
+    Rules,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -316,6 +341,7 @@ impl Default for Config {
             layout: DEFAULT_LAYOUT.into(),
             theme: DEFAULT_THEME.into(),
             hide_windows_taskbar: true,
+            windows: WindowFrames::Full,
             position: Position::Auto,
             corners: 0,
             colors: Colors::default(),
@@ -339,6 +365,7 @@ impl Default for Colors {
             background: None,
             text: None,
             accent: None,
+            second: None,
         }
     }
 }
@@ -369,6 +396,7 @@ impl Default for Style {
             font: "Segoe UI Variable Text".into(),
             display: "Segoe UI Variable Display".into(),
             display_weight: 400,
+            display_italic: false,
             bar_opacity: 0.8,
             border: 0.0,
             glow: 0.0,
@@ -750,6 +778,8 @@ pub enum Setting {
     Layout,
     /// Lado de la barra principal, o "auto".
     Position,
+    /// Las de otros programas: "full", "border" o "none".
+    Windows,
 }
 
 /// Cambia un ajuste en `config.toml` sin tocar el resto del archivo.
@@ -760,6 +790,7 @@ pub fn choose(folder: &Path, setting: Setting, value: &str) -> io::Result<()> {
         Setting::Theme => "theme",
         Setting::Layout => "layout",
         Setting::Position => "position",
+        Setting::Windows => "windows",
     };
     write_whole(&file, &with_value(&text, name, value))
 }

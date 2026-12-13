@@ -97,6 +97,15 @@ pub enum Row {
         date: String,
         minute: u32,
     },
+    Sun {
+        time: String,
+        date: String,
+    },
+    Hands {
+        hour: u32,
+        minute: u32,
+        date: String,
+    },
     Arcs(Vec<Gauge>),
     Rings(Vec<Gauge>),
     Cover(Media),
@@ -232,6 +241,7 @@ fn looks(data: &Data) -> Vec<Card> {
             Setting::Theme => ("Tema", '\u{E790}', 0.0),
             Setting::Layout => ("Distribución", '\u{E80A}', 0.4),
             Setting::Position => ("Posición de la barra", '\u{E7C2}', 0.15),
+            Setting::Windows => ("Otras ventanas", '\u{E737}', 0.55),
         };
         let rows = options.iter().map(|(name, value, current)| Row::Choice {
             symbol: if *current { '\u{E73E}' } else { symbol },

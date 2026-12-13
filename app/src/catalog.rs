@@ -299,6 +299,7 @@ fn commands(looks: Looks, own: &BTreeMap<String, String>) -> Vec<Entry> {
             Setting::Theme => ("Tema", "theme", '\u{E790}'),
             Setting::Layout => ("Distribución", "layout", '\u{E80A}'),
             Setting::Position => ("Barra", "posición", '\u{E7C2}'),
+            Setting::Windows => ("Otras ventanas", "bordes", '\u{E737}'),
         };
         all.extend(options.into_iter().map(|(label, value, _)| {
             let name = format!("{what}: {label}");

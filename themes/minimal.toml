@@ -1,0 +1,19 @@
+# Solo texto e iconos: ni fondos, ni bordes, ni colores de más.
+[colors]
+tint = 0.0
+variety = 0.0
+
+[style]
+display = "Segoe UI Variable Display"
+display_weight = 250
+bar_opacity = 0.0
+shadow = 0.7
+
+[launcher]
+radius = 10
+
+[widgets]
+frame = "none"
+clock = "digits"
+media = "row"
+system = "bars"

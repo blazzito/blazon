@@ -32,6 +32,8 @@ const GAP: i32 = 2;
 const DOT: i32 = 18;
 const DOT_ACTIVE: i32 = 32;
 const DOT_THICKNESS: i32 = 8;
+/// Con menos opacidad que esta, el tema no quiere fondo.
+const CLEAR: f32 = 0.15;
 /// Lo que queda a la vista de una barra oculta, para poder llamarla.
 const PEEK: i32 = 2;
 
@@ -413,10 +415,18 @@ impl Bar {
                     surface::floating(painter, area, radius, opacity, palette, &state.style)?;
                 }
             }
-            for (index, (item, area)) in self.items.iter().enumerate() {
-                self.draw_item(gpu, painter, state, item, *area, self.hover == Some(index))?;
+            let items = |painter: &Painter| {
+                for (index, (item, area)) in self.items.iter().enumerate() {
+                    let hover = self.hover == Some(index);
+                    self.draw_item(gpu, painter, state, item, *area, hover)?;
+                }
+                Ok(())
+            };
+            if opacity > CLEAR {
+                return items(painter);
             }
-            Ok(())
+            // Directamente sobre el fondo de pantalla: hace falta contraste.
+            painter.lit(surface::light(palette, &state.style), items)
         })
     }
 
@@ -609,7 +619,7 @@ impl Bar {
     /// leería: se hace casi opaco.
     pub fn opacity(&self, style: &Style) -> f32 {
         let opacity = self.config.opacity.unwrap_or(style.bar_opacity);
-        if self.config.blur && self.backdrop.is_none() {
+        if self.config.blur && self.backdrop.is_none() && opacity > CLEAR {
             opacity.max(if style.glow > 0.0 { 0.75 } else { 0.92 })
         } else {
             opacity

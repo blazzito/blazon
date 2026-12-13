@@ -4,14 +4,15 @@ use std::{collections::HashMap, path::PathBuf, thread};
 
 use anyhow::Result;
 use blazon_config::{
-    CONFIG_FILE, Config, EdgeName, Position, Setting, WidgetKind, choose, layouts, load_pins,
-    save_pins, themes,
+    CONFIG_FILE, Config, EdgeName, Position, Setting, WidgetKind, WindowFrames, choose, layouts,
+    load_pins, save_pins, themes,
 };
 use blazon_core::{Edge, Rect, until_next_minute};
 use blazon_win::{
     appearance, apps,
     badges::Badges,
     clipboard, desktops,
+    frames::{Frames, Look},
     hotkey::{Hotkey, Modifiers, WindowsKey},
     keys,
     monitors::{self, Monitor},
@@ -68,6 +69,8 @@ pub struct Shell {
     bars: Vec<Bar>,
     corners: Vec<Corners>,
     widgets: Widgets,
+    /// Las ventanas de los demás programas.
+    frames: Frames,
     /// Falta comprobar si hay que dibujar algún widget.
     widgets_changed: bool,
     gpu: Gpu,
@@ -141,6 +144,7 @@ impl Shell {
             bars: Vec::new(),
             corners: Vec::new(),
             widgets: Widgets::new(&folder),
+            frames: Frames::default(),
             widgets_changed: true,
             gpu: Gpu::new(&config.style)?,
             blur: None,
@@ -159,6 +163,7 @@ impl Shell {
             state,
             wheel: 0,
         };
+        shell.dress();
         shell.update_clock();
         shell.update_hotkeys();
         shell.apply_config()?;
@@ -534,6 +539,16 @@ impl Shell {
                     side("Derecha", "right", Position::Edge(EdgeName::Right)),
                     side("La de la distribución", "auto", Position::Auto),
                 ],
+            ),
+            (
+                Setting::Windows,
+                [
+                    ("Borde y título", "full", WindowFrames::Full),
+                    ("Solo el borde", "border", WindowFrames::Border),
+                    ("Como las pone Windows", "none", WindowFrames::None),
+                ]
+                .map(|(label, value, it)| (label.into(), value.into(), it == self.config.windows))
+                .into(),
             ),
         ]
     }
@@ -1058,11 +1073,25 @@ impl Shell {
         let palette = self.theme.palette(&self.config.colors);
         let changed = replace(&mut self.state.palette, palette);
         if changed {
+            self.dress();
             for corners in &self.corners {
                 corners.draw(&self.gpu, &self.state)?;
             }
         }
         Ok(changed)
+    }
+
+    /// Viste los menús y las ventanas ajenas con los colores del tema.
+    fn dress(&mut self) {
+        let (palette, style) = (&self.state.palette, &self.state.style);
+        menu::set_look(palette, &style.font);
+        let look = (self.config.windows != WindowFrames::None).then(|| Look {
+            border: (palette.accent, palette.background.mix(palette.accent, 0.35)),
+            title: (self.config.windows == WindowFrames::Full)
+                .then_some((palette.background, palette.text)),
+            square: style.brackets,
+        });
+        self.frames.update(&self.state.windows, look);
     }
 
     fn update_volume(&mut self) -> bool {
@@ -1075,6 +1104,7 @@ impl Shell {
         if !self.state.set_windows(self.tasks.list()) {
             return Ok(false);
         }
+        self.dress();
         for bar in &mut self.bars {
             let covered = self.state.is_covered(bar.monitor());
             bar.set_covered(&self.gpu, &self.state, covered)?;
@@ -1111,6 +1141,7 @@ impl Shell {
                     self.state.style = self.config.style.clone();
                     self.update_clock();
                     self.update_palette()?;
+                    self.dress();
                     self.apply_config()?;
                     if self.tray.is_some() != self.replaces_taskbar() {
                         self.take_tray();
@@ -1274,6 +1305,7 @@ impl Drop for Shell {
         // Primero se libera el espacio y luego vuelve la barra de Windows.
         self.bars.clear();
         self.tray = None;
+        self.frames = Frames::default();
         taskbar::restore();
     }
 }

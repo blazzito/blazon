@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod desktop;
 pub mod desktops;
 pub mod detached;
+pub mod frames;
 pub mod hotkey;
 pub mod keys;
 pub mod media;

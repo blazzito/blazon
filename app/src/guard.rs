@@ -5,7 +5,7 @@
 use std::{os::windows::process::CommandExt, process::Command};
 
 use anyhow::Result;
-use blazon_win::{appbar, detached, taskbar};
+use blazon_win::{appbar, detached, frames, taskbar};
 use windows::Win32::{
     Foundation::{CloseHandle, WAIT_TIMEOUT},
     System::Threading::{
@@ -53,9 +53,10 @@ pub fn run(pid: u32) {
     restore();
 }
 
-/// Libera el espacio reservado y devuelve la barra de Windows.
+/// Libera el espacio reservado y devuelve la barra y las ventanas a Windows.
 pub fn restore() {
     appbar::purge_dead();
+    frames::restore_all();
     taskbar::restore();
 }
 

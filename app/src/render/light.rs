@@ -46,6 +46,8 @@ pub struct Light {
     pub glow: f32,
     pub shadow: f32,
     pub color: Rgb,
+    /// Color de la sombra: lo contrario que el texto.
+    pub shade: Rgb,
 }
 
 /// Parte de una circunferencia. Los ángulos van en vueltas, desde arriba y en
@@ -68,8 +70,8 @@ impl Painter<'_> {
         }
         let drawing = self.record(paint)?;
         if light.shadow > 0.0 {
-            self.halo(&drawing, BLACK, light.shadow, 1.5)?;
-            self.halo(&drawing, BLACK, light.shadow * 0.8, 7.0)?;
+            self.halo(&drawing, light.shade, light.shadow, 1.5)?;
+            self.halo(&drawing, light.shade, light.shadow * 0.8, 7.0)?;
         }
         if light.glow > 0.0 {
             self.halo(&drawing, light.color, light.glow * 0.55, 11.0)?;
@@ -238,20 +240,36 @@ impl Painter<'_> {
         }
     }
 
-    pub fn arc(&self, arc: Arc, color: Rgb, opacity: f32) -> Result<()> {
+    /// Del primer color al segundo, de izquierda a derecha.
+    pub fn arc(&self, arc: Arc, (color, end): (Rgb, Rgb), opacity: f32) -> Result<()> {
         let turn = arc.to - arc.from;
         if turn <= 0.0 {
             return Ok(());
         }
-        let brush = self.brush(color, opacity)?;
+        let brush: ID2D1Brush = if color == end {
+            self.brush(color, opacity)?.cast()?
+        } else {
+            let reach = arc.radius + arc.thickness;
+            self.linear(
+                &[(0.0, color, opacity), (1.0, end, opacity)],
+                (arc.center.0 - reach, 0.0),
+                (arc.center.0 + reach, 0.0),
+                D2D1_EXTEND_MODE_CLAMP,
+            )?
+            .cast()?
+        };
         if turn >= 0.999 {
-            return self.ellipse(
-                arc.center,
-                (arc.radius, arc.radius),
-                arc.thickness,
-                color,
-                opacity,
-            );
+            let whole = D2D1_ELLIPSE {
+                point: point(arc.center),
+                radiusX: arc.radius,
+                radiusY: arc.radius,
+            };
+            // SAFETY: Igual que en `lit`.
+            unsafe {
+                self.context
+                    .DrawEllipse(&whole, &brush, arc.thickness, None)
+            };
+            return Ok(());
         }
         let size = D2D_SIZE_F {
             width: arc.radius,
@@ -315,6 +333,41 @@ impl Painter<'_> {
             } else {
                 self.context.FillEllipse(&shape, &brush);
             }
+        }
+        Ok(())
+    }
+
+    /// Círculo relleno de arriba abajo con `stops`, que pueden dejar huecos.
+    pub fn disc(&self, center: (f32, f32), radius: f32, stops: &[(f32, Rgb, f32)]) -> Result<()> {
+        let brush = self.linear(
+            stops,
+            (0.0, center.1 - radius),
+            (0.0, center.1 + radius),
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        let shape = D2D1_ELLIPSE {
+            point: point(center),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: Igual que en `lit`.
+        unsafe { self.context.FillEllipse(&shape, &brush) };
+        Ok(())
+    }
+
+    pub fn line(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        thickness: f32,
+        color: Rgb,
+        opacity: f32,
+    ) -> Result<()> {
+        let brush = self.brush(color, opacity)?;
+        // SAFETY: Igual que en `lit`.
+        unsafe {
+            self.context
+                .DrawLine(point(from), point(to), &brush, thickness, None);
         }
         Ok(())
     }
@@ -389,11 +442,11 @@ impl Painter<'_> {
         &self,
         area: Rect,
         radius: f32,
-        color: Rgb,
+        (color, end): (Rgb, Rgb),
         (above, below): (f32, f32),
     ) -> Result<()> {
         let brush = self.linear(
-            &[(0.0, color, above), (1.0, color, below)],
+            &[(0.0, color, above), (1.0, end, below)],
             (0.0, area.top as f32),
             (0.0, area.bottom as f32),
             D2D1_EXTEND_MODE_CLAMP,

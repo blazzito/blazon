@@ -5,7 +5,8 @@
 # o el nombre de un archivo tuyo en la carpeta layouts, junto a este.
 layout = "floating"
 
-# Cómo se ve: "blazzito", "holograma", o un archivo tuyo en la carpeta themes.
+# Cómo se ve: "blazzito", "holograma", "vice", "synthwave", "minimal",
+# "elegante", o un archivo tuyo en la carpeta themes.
 theme = "blazzito"
 
 # Lo que escribas aquí abajo manda sobre los dos. Quita el # para usarlo.
@@ -17,6 +18,10 @@ theme = "blazzito"
 
 # Oculta la barra de Windows mientras Blazon está abierto.
 # hide_windows_taskbar = true
+
+# Borde y título de las demás ventanas, del color del tema: "full", "border"
+# (sin la barra de título) o "none". Al salir vuelven a como estaban.
+# windows = "full"
 
 # [colors]
 # De dónde sale el color: "wallpaper" (el fondo), "windows" (el acento del
@@ -30,6 +35,7 @@ theme = "blazzito"
 # background = "#101018"
 # text = "#f0f0f5"
 # accent = "#7aa2f7"
+# second = "#f7a27a"      # donde acaban los degradados
 
 # [clock]
 # Formatos de Windows: d M y para la fecha, h H m s t para la hora.
@@ -64,12 +70,13 @@ theme = "blazzito"
 # [widgets]
 # Aspecto de los widgets del escritorio. Se añaden y se colocan con el clic
 # derecho sobre la barra.
-# frame = "none"          # "card" en una tarjeta, "none" sin caja, "projection" como un holograma
+# frame = "none"          # "card" en una tarjeta, "none" sin caja, "projection" como un holograma,
+#                         # "horizon" sobre una rejilla, "stripes" con franjas, "rules" entre líneas
 # radius = 14             # este y los dos siguientes, solo para las tarjetas
 # opacity = 0.6
 # blur = true
 # tilt = 0.0              # perspectiva: de 0.0 a 1.0
-# clock = "digits"        # "digits" o "ring"
+# clock = "digits"        # "digits", "ring", "sun" o "hands"
 # media = "cover"         # "row" o "cover"
 # system = "arcs"         # "bars", "arcs" o "rings"
 
@@ -77,6 +84,7 @@ theme = "blazzito"
 # font = "Segoe UI Variable Text"
 # display = "Segoe UI Variable Display"   # letra de los números grandes
 # display_weight = 600    # su grosor, de 100 a 900
+# display_italic = false
 # Todo esto va de 0.0 a 1.0:
 # bar_opacity = 0.72
 # border = 0.35           # línea de color alrededor de barras y paneles

@@ -18,6 +18,9 @@ pub struct Palette {
     pub text: Rgb,
     pub accent: Rgb,
     pub attention: Rgb,
+    /// Donde acaban los degradados que empiezan en el acento, si el tema
+    /// tiene dos colores.
+    pub second: Option<Rgb>,
     /// Cuánto se separan los tonos de unas secciones y otras, de 0 a 1.
     pub variety: f32,
 }
@@ -95,6 +98,11 @@ impl Rgb {
         }
     }
 
+    /// La que percibe el ojo, de 0 a 1.
+    pub fn lightness(self) -> f32 {
+        self.lch().l
+    }
+
     fn lch(self) -> Lch {
         let [r, g, b] = [self.r, self.g, self.b].map(to_linear);
         let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
@@ -159,6 +167,7 @@ impl Palette {
                 text: shade(0.24, tint * 0.7, seed.h),
                 accent: shade(0.52, strength, seed.h),
                 attention: shade(0.58, 0.15, ORANGE),
+                second: None,
                 variety: 1.0,
             }
         } else {
@@ -167,6 +176,7 @@ impl Palette {
                 text: shade(0.95, tint * 0.3, seed.h),
                 accent: shade(0.78, strength, seed.h),
                 attention: shade(0.80, 0.14, ORANGE),
+                second: None,
                 variety: 1.0,
             }
         }

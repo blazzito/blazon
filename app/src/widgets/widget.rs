@@ -37,7 +37,7 @@ use crate::{
         content::{self, Card, Command, Row},
         view::{self, Frame, HitAction, Layout},
     },
-    render::{Canvas, Font, Gpu, Light, Painter},
+    render::{Canvas, Font, Gpu, Painter},
     state::State,
     surface,
     window::Window,
@@ -50,8 +50,10 @@ const CLOSE: i32 = 24;
 const MEMO_MIN: i32 = 96;
 /// Sin caja, sitio alrededor para la luz y la sombra.
 const HALO: i32 = 22;
-/// Alto de la base de un holograma.
+/// Lo que se añade debajo para la base de cada marco.
 const BASE: i32 = 30;
+const FLOOR: i32 = 56;
+const STRIPES: i32 = 18;
 /// Cuánto más lejos queda el borde lejano de un widget muy girado.
 const DEPTH: f32 = 0.42;
 /// Un texto pegado más largo se corta.
@@ -224,7 +226,9 @@ impl Widget {
         self.hover = self.hover.filter(|&index| index < self.layout.hits.len());
         let base = match self.style.frame {
             WidgetFrame::Projection => self.px(BASE),
-            WidgetFrame::Card | WidgetFrame::None => 0,
+            WidgetFrame::Horizon => self.px(FLOOR),
+            WidgetFrame::Stripes => self.px(STRIPES),
+            WidgetFrame::Card | WidgetFrame::None | WidgetFrame::Rules => 0,
         };
         self.place(gpu, (width, self.layout.height + base))?;
         self.draw(gpu, state, editing)?;
@@ -259,7 +263,11 @@ impl Widget {
 
     /// Lo gira el compositor: no hace falta volver a dibujarlo.
     fn turn(&mut self, gpu: &Gpu, appearing: bool) -> Result<()> {
-        let switch_on = appearing && self.style.frame == WidgetFrame::Projection;
+        let switch_on = appearing
+            && matches!(
+                self.style.frame,
+                WidgetFrame::Projection | WidgetFrame::Horizon
+            );
         let tilt = self.wanted_tilt();
         if tilt != self.tilt || switch_on {
             self.tilt = tilt;
@@ -287,8 +295,17 @@ impl Widget {
         let row = match self.style.clock.after(self.config.design) {
             ClockDesign::Ring => Row::Dial {
                 time,
-                date: clock::format_date("ddd d MMM", clock::today()),
+                date: short_date(),
                 minute: u32::from(clock::now().wMinute),
+            },
+            ClockDesign::Sun => Row::Sun {
+                time,
+                date: short_date(),
+            },
+            ClockDesign::Hands => Row::Hands {
+                hour: u32::from(clock::now().wHour),
+                minute: u32::from(clock::now().wMinute),
+                date: short_date(),
             },
             ClockDesign::Digits if self.is_bare() => Row::Digits { time, date },
             ClockDesign::Digits => Row::Clock { time, date },
@@ -391,12 +408,9 @@ impl Widget {
         hover: Option<usize>,
     ) -> Result<()> {
         let style = &state.style;
-        let accent = state.palette.accent;
-        let light = Light {
-            glow: style.glow,
-            shadow: style.shadow,
-            color: accent,
-        };
+        let palette = &state.palette;
+        let accent = palette.accent;
+        let light = surface::light(palette, style);
         let whole = self.whole();
         let projected = self.style.frame == WidgetFrame::Projection;
         painter.scanned(style.scanlines, whole, || {
@@ -404,8 +418,12 @@ impl Widget {
                 self.draw_beam(painter, accent)?;
             }
             painter.lit(light, |painter| {
-                if projected {
-                    self.draw_base(painter, accent)?;
+                match self.style.frame {
+                    WidgetFrame::Projection => self.draw_base(painter, accent)?,
+                    WidgetFrame::Horizon => self.draw_floor(painter, palette)?,
+                    WidgetFrame::Stripes => self.draw_stripes(painter, palette)?,
+                    WidgetFrame::Rules => self.draw_rules(painter, accent)?,
+                    WidgetFrame::Card | WidgetFrame::None => {}
                 }
                 self.layout.draw(gpu, painter, state, 0, hover)
             })
@@ -439,6 +457,88 @@ impl Widget {
         painter.ellipse(center, (wide, high), 1.6 * unit, color, 0.95)?;
         painter.ellipse(center, (wide * 1.22, high * 1.35), unit, color, 0.3)?;
         painter.ellipse(center, (wide * 0.62, high * 0.55), 0.0, color, 0.55)
+    }
+
+    /// Rejilla en perspectiva: las líneas de fuga salen del centro y las
+    /// horizontales se juntan al alejarse.
+    fn draw_floor(&self, painter: &Painter, palette: &Palette) -> Result<()> {
+        const FAN: i32 = 9;
+        const DEEP: i32 = 6;
+        let unit = self.scale();
+        let (line, glow) = (palette.second.unwrap_or(palette.accent), palette.accent);
+        let (left, right) = (10.0 * unit, self.rect.width() as f32 - 10.0 * unit);
+        let bottom = self.rect.height() as f32 - 8.0 * unit;
+        let top = bottom - (FLOOR - 10) as f32 * unit;
+        let middle = (left + right) / 2.0;
+        for step in -FAN..=FAN {
+            let part = step as f32 / FAN as f32;
+            let far = middle + part * (right - left) * 0.5;
+            let near = middle + part * (right - left) * 1.5;
+            // Las de los lados se salen: acaban donde acaba el suelo.
+            let end = near.clamp(left, right);
+            let share = if (near - far).abs() < 0.01 {
+                1.0
+            } else {
+                (end - far) / (near - far)
+            };
+            let foot = (end, top + (bottom - top) * share);
+            painter.line((far, top), foot, unit, line, 0.6)?;
+        }
+        for step in 1..=DEEP {
+            let part = (step as f32 / DEEP as f32).powf(1.9);
+            let y = top + (bottom - top) * part;
+            painter.line((left, y), (right, y), unit, line, 0.35 + part * 0.4)?;
+        }
+        painter.line((left, top), (right, top), 2.0 * unit, glow, 1.0)
+    }
+
+    /// Tres franjas, cada una más corta que la de arriba.
+    fn draw_stripes(&self, painter: &Painter, palette: &Palette) -> Result<()> {
+        let end = palette.second.unwrap_or(palette.accent);
+        let cool = Rgb::from_bytes(0x35, 0xD6, 0xD0);
+        let bottom = self.rect.height() - self.px(STRIPES + 6);
+        let side = self.px(HALO + 10);
+        for (index, color) in (0..).zip([end, palette.accent, cool]) {
+            let top = bottom + self.px(7) * index;
+            let short = self.px(26) * index;
+            let stripe = Rect {
+                left: side + short,
+                top,
+                right: self.rect.width() - side - short,
+                bottom: top + self.px(3),
+            };
+            painter.fill(stripe, self.px(2) as f32, color, 0.95)?;
+        }
+        Ok(())
+    }
+
+    /// Una línea arriba y otra abajo, con un rombo en medio.
+    fn draw_rules(&self, painter: &Painter, color: Rgb) -> Result<()> {
+        let unit = self.scale();
+        let width = self.rect.width() as f32;
+        let (middle, half) = (width / 2.0, width * 0.34);
+        let (gap, gem) = (10.0 * unit, 3.5 * unit);
+        for y in [11.0 * unit, self.rect.height() as f32 - 11.0 * unit] {
+            for side in [-1.0, 1.0] {
+                let (from, to) = (middle + gap * side, middle + half * side);
+                painter.line((from, y), (to, y), unit, color, 0.8)?;
+                painter.line(
+                    (middle, y - gem),
+                    (middle + gem * side, y),
+                    unit,
+                    color,
+                    1.0,
+                )?;
+                painter.line(
+                    (middle, y + gem),
+                    (middle + gem * side, y),
+                    unit,
+                    color,
+                    1.0,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Sin salirse de su monitor.
@@ -668,7 +768,8 @@ impl Widget {
         let design = self.config.design;
         let content = match self.config.kind {
             WidgetKind::Clock => match self.style.clock.after(design) {
-                ClockDesign::Ring => 256,
+                ClockDesign::Ring | ClockDesign::Hands => 256,
+                ClockDesign::Sun => 280,
                 ClockDesign::Digits if self.is_bare() => 420,
                 ClockDesign::Digits => 320,
             },
@@ -720,6 +821,10 @@ const fn sized(left: i32, top: i32, (width, height): (i32, i32)) -> Rect {
         right: left + width,
         bottom: top + height,
     }
+}
+
+fn short_date() -> String {
+    clock::format_date("ddd d MMM", clock::today())
 }
 
 /// DirectWrite cuenta en unidades UTF-16.
