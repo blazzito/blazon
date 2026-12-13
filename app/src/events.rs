@@ -6,12 +6,14 @@
 
 use std::cell::{Cell, RefCell};
 
+use blazon_core::scale;
 use blazon_win::{signal::Signal, tray::OWN_BROADCAST};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook},
         Controls::WM_MOUSELEAVE,
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
@@ -20,19 +22,20 @@ use windows::Win32::{
         WindowsAndMessaging::{
             DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-            EndMenu, KillTimer, MA_NOACTIVATE, PostMessageW, PostQuitMessage,
-            RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, WA_INACTIVE,
-            WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
+            EndMenu, GetWindowRect, HTCAPTION, HTCLIENT, KillTimer, MA_NOACTIVATE, PostMessageW,
+            PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SWP_NOACTIVATE,
+            SWP_NOZORDER, SetTimer, SetWindowPos, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
+            WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
             WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
-            WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE,
-            WM_TIMER,
+            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+            WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
         },
     },
 };
 use windows::core::w;
 
-use crate::menu;
+use crate::{menu, settings};
 
 /// Avisos de Explorer a una barra (`ABN_*`).
 pub const WM_APPBAR: u32 = WM_APP;
@@ -43,6 +46,9 @@ pub const WM_LAUNCHER: u32 = WM_APP + 2;
 
 /// Aviso de `SHELLHOOK`: una ventana parpadea para pedir atención.
 const HSHELL_FLASH: u32 = 0x8006;
+
+/// `MK_LBUTTON`: el botón izquierdo, en los mensajes del ratón.
+const LEFT_HELD: usize = 0x0001;
 
 const TIMER_CLOCK: usize = 1;
 const TIMER_WINDOWS: usize = 2;
@@ -93,6 +99,8 @@ pub enum Event {
     Panel,
     /// Lo mismo, para los widgets.
     WidgetData,
+    /// Se ha elegido un archivo, o se ha cancelado.
+    Files,
     /// Toca refrescar o cerrar una ventana.
     Tick(HWND),
     /// Se ha pulsado el botón izquierdo, aún sin soltar.
@@ -105,6 +113,8 @@ pub enum Event {
     Place(HWND),
     Pointer(HWND, i32, i32),
     PointerLeft(HWND),
+    /// El puntero se mueve por los ajustes sin el botón pulsado.
+    Unheld(HWND),
     HideDue(HWND),
     Click(HWND, Button, i32, i32),
     /// Muescas de la rueda sobre una barra, en unidades de `WHEEL_DELTA`.
@@ -149,6 +159,7 @@ pub enum Source {
     Badges,
     Panel,
     Widgets,
+    Files,
 }
 
 thread_local! {
@@ -334,6 +345,7 @@ pub unsafe extern "system" fn controller_proc(
             code if code == Source::Panel as usize => push(Event::Panel),
             code if code == Source::Widgets as usize => push(Event::WidgetData),
             code if code == Source::Apps as usize => push(Event::Apps),
+            code if code == Source::Files as usize => push(Event::Files),
             code if code == Source::Seed as usize => push(Event::Appearance),
             code if code == Source::Wallpaper as usize => {
                 set_timer(hwnd, TIMER_APPEARANCE, APPEARANCE_SETTLE_MS);
@@ -481,6 +493,55 @@ pub unsafe extern "system" fn popup_proc(
         WM_CLOSE => push(Event::Dismiss(hwnd)),
         // SAFETY: Se reenvía sin cambios.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+/// La ventana de ajustes: como un panel, pero se puede mover y no se cierra al
+/// pasar a otra.
+pub unsafe extern "system" fn settings_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        // SAFETY: Se reenvía sin cambios.
+        WM_ACTIVATE => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        WM_MOUSEMOVE if wparam.0 & LEFT_HELD == 0 => {
+            push(Event::Unheld(hwnd));
+            // SAFETY: Se reenvía sin cambios.
+            unsafe { popup_proc(hwnd, message, wparam, lparam) }
+        }
+        WM_NCHITTEST => {
+            let (x, y) = position(lparam);
+            let mut area = RECT::default();
+            // SAFETY: Ventana de este hilo y estructura local.
+            let dpi = unsafe {
+                let _ = GetWindowRect(hwnd, &mut area);
+                GetDpiForWindow(hwnd)
+            };
+            let header = y < area.top + scale(settings::HEADER, dpi);
+            let title = header && x < area.right - scale(settings::CLOSE, dpi);
+            LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize)
+        }
+        WM_DPICHANGED => {
+            // SAFETY: Windows entrega el sitio que le corresponde.
+            unsafe {
+                let area = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            push(Event::Place(hwnd))
+        }
+        // SAFETY: Igual.
+        _ => unsafe { popup_proc(hwnd, message, wparam, lparam) },
     }
 }
 

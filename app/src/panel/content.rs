@@ -2,7 +2,7 @@
 
 use std::array;
 
-use blazon_config::{Setting, WidgetKind};
+use blazon_config::WidgetKind;
 use blazon_core::calendar::Date;
 use blazon_win::{
     media::{Media, MediaCommand},
@@ -13,7 +13,11 @@ use blazon_win::{
     wireless::{Bluetooth, Wifi, Wireless},
 };
 
-use crate::{clock, modules};
+use super::controls::{Chip, Dial, Entry, Sample, Swatch};
+use crate::{
+    clock, modules,
+    settings::{Act, Knob},
+};
 
 /// Redes y dispositivos a la vista; para lo demás están los ajustes de Windows.
 const MAX_LISTED: usize = 6;
@@ -26,12 +30,7 @@ pub enum Kind {
     Tray,
     /// Añadir y mover widgets; lo demás se hace sobre ellos.
     Widgets,
-    /// Tema, distribución y posición.
-    Looks,
 }
-
-/// Cada ajuste con sus valores: nombre, valor y si es el actual.
-pub type Looks = Vec<(Setting, Vec<(String, String, bool)>)>;
 
 /// Datos de un panel abierto. Cada uno usa solo los suyos.
 #[derive(Default)]
@@ -46,7 +45,6 @@ pub struct Data {
     /// Meses que se ha alejado del actual.
     pub month: i32,
     pub tray: Vec<TrayIcon>,
-    pub looks: Looks,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +116,29 @@ pub enum Row {
         caret: Option<u32>,
         selected: bool,
     },
+    // Controles de los ajustes.
+    Chips {
+        name: &'static str,
+        chips: Vec<Chip>,
+        columns: i32,
+    },
+    Switch {
+        name: &'static str,
+        on: bool,
+        act: Act,
+    },
+    Swatches(Vec<Swatch>),
+    Gallery(Vec<Sample>),
+    Knob(Dial),
+    Field(Entry),
+}
+
+/// Los textos que se escriben en los ajustes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    ThemeName,
+    Author,
+    Hex,
 }
 
 /// Un tanto por ciento con su nombre.
@@ -148,6 +169,8 @@ pub enum Picture {
 pub enum Target {
     Master,
     App(String),
+    /// No es un volumen: lo mueve la ventana de ajustes.
+    Knob(Knob),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,8 +189,8 @@ pub enum Command {
     Open(&'static str),
     Notifications,
     AddWidget(WidgetKind),
-    /// Un ajuste y su nuevo valor.
-    Choose(Setting, String),
+    /// De la ventana de ajustes.
+    Act(Act),
     /// Cierra el panel.
     Done,
 }
@@ -179,7 +202,6 @@ pub fn cards(kind: Kind, data: &Data) -> Vec<Card> {
         Kind::Calendar => calendar(data),
         Kind::Tray => tray(data),
         Kind::Widgets => widgets(),
-        Kind::Looks => looks(data),
     }
 }
 
@@ -233,26 +255,6 @@ fn widgets() -> Vec<Card> {
             ],
         ),
     ]
-}
-
-fn looks(data: &Data) -> Vec<Card> {
-    let cards = data.looks.iter().map(|(setting, options)| {
-        let (title, symbol, turn) = match setting {
-            Setting::Theme => ("Tema", '\u{E790}', 0.0),
-            Setting::Layout => ("Distribución", '\u{E80A}', 0.4),
-            Setting::Position => ("Posición de la barra", '\u{E7C2}', 0.15),
-            Setting::Windows => ("Otras ventanas", '\u{E737}', 0.55),
-        };
-        let rows = options.iter().map(|(name, value, current)| Row::Choice {
-            symbol: if *current { '\u{E73E}' } else { symbol },
-            name: name.clone(),
-            detail: "",
-            active: *current,
-            command: Some(Command::Choose(*setting, value.clone())),
-        });
-        card(title, turn, rows.collect())
-    });
-    cards.collect()
 }
 
 fn sound(data: &Data) -> Vec<Card> {

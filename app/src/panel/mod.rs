@@ -2,6 +2,7 @@
 //! bandeja. Como el launcher, solo existen mientras están abiertos.
 
 pub mod content;
+pub mod controls;
 mod designs;
 pub mod view;
 
@@ -9,7 +10,6 @@ use anyhow::Result;
 use blazon_config::Launcher as Style;
 use blazon_core::{Edge, Rect, scale};
 use blazon_win::{
-    media,
     mixer::{self, Mixer},
     monitors::Monitor,
     system::Meter,
@@ -30,7 +30,7 @@ use windows::{
     },
 };
 
-pub use content::{Command, Kind, Looks, Target};
+pub use content::{Command, Kind, Target};
 use content::{Data, cards};
 use view::{Frame, HitAction, Layout};
 
@@ -141,7 +141,7 @@ impl Panel {
         panel.draw(gpu, state)?;
         gpu.present()?;
         panel.window.focus();
-        if !matches!(kind, Kind::Tray | Kind::Widgets | Kind::Looks) {
+        if !matches!(kind, Kind::Tray | Kind::Widgets) {
             events::schedule_tick(panel.hwnd(), REFRESH_MS);
         }
         Ok(panel)
@@ -153,10 +153,6 @@ impl Panel {
 
     pub const fn monitor(&self) -> Monitor {
         self.anchor.monitor
-    }
-
-    pub const fn anchor(&self) -> Anchor {
-        self.anchor
     }
 
     pub const fn kind(&self) -> Kind {
@@ -190,7 +186,7 @@ impl Panel {
                 }
             }
             Kind::Calendar => self.data.usage = self.meter.read(),
-            Kind::Tray | Kind::Widgets | Kind::Looks => {}
+            Kind::Tray | Kind::Widgets => {}
         }
         self.ticks += 1;
     }
@@ -232,7 +228,7 @@ impl Panel {
             Command::Month(0) => self.data.month = 0,
             Command::Month(months) => self.data.month += months,
             Command::Media(command) => {
-                self.in_worker(move || media::send(command), Request::Media);
+                self.in_media(Request::MediaCommand(command));
             }
             Command::Wifi(on) => {
                 // Se enseña ya; si Windows no lo hace, la consulta lo corrige.
@@ -255,12 +251,12 @@ impl Panel {
             }
             Command::Disconnect => self.in_worker(wireless::disconnect, Request::Wireless),
             // De esto se encarga el shell.
-            Command::Level(Target::Master, _)
-            | Command::Mute(Target::Master)
+            Command::Level(Target::Master | Target::Knob(_), _)
+            | Command::Mute(Target::Master | Target::Knob(_))
             | Command::Open(_)
             | Command::Notifications
             | Command::AddWidget(_)
-            | Command::Choose(..)
+            | Command::Act(_)
             | Command::Done => {}
         }
     }
@@ -332,21 +328,34 @@ impl Panel {
         Outcome::Stay
     }
 
-    /// La rueda mueve el control que tiene debajo o, si no, la lista.
+    /// La rueda mueve el control que tiene debajo, pasa a otra aplicación que
+    /// reproduzca algo o, si no, mueve la lista.
     pub fn wheel(&mut self, notches: i32, step: i32) -> Outcome {
         let over = self.hover.map(|index| &self.layout.hits[index].action);
         if matches!(over, Some(HitAction::Slide { .. })) {
             return self.nudge(notches * step, 0);
         }
+        if matches!(over, Some(HitAction::Run(Command::Media(_)))) {
+            self.in_media(Request::MediaTurn(-notches));
+            return Outcome::Stay;
+        }
         self.scroll -= notches * self.px(48);
         Outcome::Stay
+    }
+
+    fn in_media(&mut self, order: Request) {
+        if let Some(worker) = &mut self.worker {
+            worker.media(order);
+        }
     }
 
     fn accept(&self) -> Outcome {
         match self.hover.map(|index| &self.layout.hits[index].action) {
             Some(HitAction::Run(command)) => Outcome::Run(command.clone()),
             Some(HitAction::Tray(icon)) => Outcome::Tray(icon.clone()),
-            Some(HitAction::Slide { .. } | HitAction::Write) | None => Outcome::Stay,
+            Some(HitAction::Slide { .. } | HitAction::Write | HitAction::Edit(_)) | None => {
+                Outcome::Stay
+            }
         }
     }
 
@@ -400,9 +409,6 @@ impl Panel {
         if self.kind == Kind::Tray {
             self.data.tray.clone_from(&state.tray);
         }
-        if self.kind == Kind::Looks {
-            self.data.looks.clone_from(&state.looks);
-        }
         let width = self.px(view::width(self.kind));
         let cards = cards(self.kind, &self.data);
         self.layout = Layout::new(cards, width, self.anchor.monitor.dpi, Frame::default());
@@ -435,7 +441,7 @@ impl Panel {
             )?;
             painter.clipped(whole.inset(self.px(1)), || {
                 self.layout
-                    .draw(gpu, painter, state, self.scroll, self.hover)
+                    .draw(gpu, painter, state.skin(), self.scroll, self.hover)
             })
         })
     }
@@ -459,8 +465,9 @@ impl Panel {
         let left = match edge {
             Edge::Left => bar.right + margin,
             Edge::Right => bar.left - margin - width,
-            _ => (item.left + (item.width() - width) / 2).clamp(free.left, free.right - width),
-        };
+            _ => item.left + (item.width() - width) / 2,
+        }
+        .clamp(free.left, free.right - width);
         let top = match edge {
             Edge::Top => bar.bottom + margin,
             Edge::Bottom => bar.top - margin - height,

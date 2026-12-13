@@ -9,24 +9,26 @@ use windows::{
     Win32::Graphics::Direct2D::{
         CLSID_D2D1ColorMatrix, CLSID_D2D1Shadow,
         Common::{
-            D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-            D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-            D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+            D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
         },
         D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-        D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-        D2D1_EXTEND_MODE, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2,
-        D2D1_IMAGE_BRUSH_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-        D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT,
-        D2D1_SHADOW_OPTIMIZATION_SPEED, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
-        D2D1_SHADOW_PROP_COLOR, D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_STROKE_STYLE_PROPERTIES,
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+        D2D1_CAP_STYLE_ROUND, D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+        D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2, D2D1_IMAGE_BRUSH_PROPERTIES,
+        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+        D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT, D2D1_SHADOW_OPTIMIZATION_SPEED,
+        D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+        D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_STROKE_STYLE_PROPERTIES,
         D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1,
         ID2D1Brush, ID2D1CommandList, ID2D1Image, ID2D1LinearGradientBrush, ID2D1RenderTarget,
     },
     Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-    core::Interface,
+    Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+    core::{Interface, Param},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -62,32 +64,131 @@ pub struct Arc {
     pub round: bool,
 }
 
+/// Un dibujo ya hecho y dónde va. Solo vale para el mismo [`super::Gpu`].
+pub struct Drawing {
+    image: ID2D1Bitmap1,
+    from: Vector2,
+    /// Cuánto hay que ampliarlo para verlo a su tamaño.
+    zoom: f32,
+}
+
 impl Painter<'_> {
     /// Dibuja `paint` y, detrás, su sombra y su luz.
     pub fn lit(&self, light: Light, paint: impl FnOnce(&Painter) -> Result<()>) -> Result<()> {
         if light.glow <= 0.0 && light.shadow <= 0.0 {
             return paint(self);
         }
-        let drawing = self.record(paint)?;
+        let Some(drawing) = self.flatten(paint)? else {
+            return Ok(());
+        };
+        // Lo muy difuso se ve igual calculado a la mitad, y cuesta la cuarta parte.
+        let small = self.halved(&drawing)?;
         if light.shadow > 0.0 {
             self.halo(&drawing, light.shade, light.shadow, 1.5)?;
-            self.halo(&drawing, light.shade, light.shadow * 0.8, 7.0)?;
+            self.halo(&small, light.shade, light.shadow * 0.8, 7.0)?;
         }
         if light.glow > 0.0 {
-            self.halo(&drawing, light.color, light.glow * 0.55, 11.0)?;
+            self.halo(&small, light.color, light.glow * 0.55, 11.0)?;
             self.halo(&drawing, light.color, light.glow * 0.6, 2.5)?;
         }
+        self.show(&drawing);
+        Ok(())
+    }
+
+    /// Un dibujo ya hecho, donde estaba.
+    pub fn show(&self, drawing: &Drawing) {
         // SAFETY: El contexto está entre BeginDraw y EndDraw.
         unsafe {
             self.context.DrawImage(
-                &drawing,
-                None,
+                &drawing.image,
+                Some(&drawing.from),
                 None,
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
         }
-        Ok(())
+    }
+
+    /// Lo que dibuje `paint`, ya en píxeles: cada sombra y cada luz lo usan, y
+    /// repetir las órdenes en todas cuesta varias veces más.
+    pub fn flatten(&self, paint: impl FnOnce(&Painter) -> Result<()>) -> Result<Option<Drawing>> {
+        let list = self.record(paint)?;
+        // SAFETY: Solo lee las medidas de una lista ya cerrada.
+        let bounds = unsafe { self.context.GetImageLocalBounds(&list)? };
+        let (left, top) = (bounds.left.floor(), bounds.top.floor());
+        let size = (bounds.right.ceil() - left, bounds.bottom.ceil() - top);
+        if !(size.0 >= 1.0 && size.1 >= 1.0) {
+            return Ok(None);
+        }
+        Ok(Some(Drawing {
+            image: self.rasterize(&list, size, &Matrix3x2::translation(-left, -top))?,
+            from: Vector2 { X: left, Y: top },
+            zoom: 1.0,
+        }))
+    }
+
+    fn halved(&self, drawing: &Drawing) -> Result<Drawing> {
+        // SAFETY: Solo lee las medidas de un mapa de bits propio.
+        let size = unsafe { drawing.image.GetPixelSize() };
+        let half = |side: u32| (side as f32 / 2.0).ceil();
+        let shrink = Matrix3x2::scale(0.5, 0.5);
+        Ok(Drawing {
+            image: self.rasterize(
+                &drawing.image,
+                (half(size.width), half(size.height)),
+                &shrink,
+            )?,
+            from: drawing.from,
+            zoom: drawing.zoom * 2.0,
+        })
+    }
+
+    /// Un mapa de bits nuevo con `image` dibujada en él.
+    fn rasterize(
+        &self,
+        image: impl Param<ID2D1Image>,
+        (width, height): (f32, f32),
+        place: &Matrix3x2,
+    ) -> Result<ID2D1Bitmap1> {
+        // SAFETY: El contexto es nuevo y solo se usa aquí; BeginDraw se cierra
+        // con EndDraw. El mapa de bits no toma datos iniciales.
+        unsafe {
+            let context = self
+                .context
+                .GetDevice()?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let target = context.CreateBitmap(
+                D2D_SIZE_U {
+                    width: width as u32,
+                    height: height as u32,
+                },
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: ManuallyDrop::new(None),
+                },
+            )?;
+            context.SetTarget(&target);
+            context.SetTransform(place);
+            context.BeginDraw();
+            context.Clear(Some(&D2D1_COLOR_F::default()));
+            context.DrawImage(
+                image,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            context.EndDraw(None, None)?;
+            Ok(target)
+        }
     }
 
     /// Guarda las órdenes de dibujo, para usarlas varias veces.
@@ -114,21 +215,15 @@ impl Painter<'_> {
     }
 
     /// La silueta de `image`, de un color y desenfocada.
-    fn halo(
-        &self,
-        image: &ID2D1CommandList,
-        Rgb { r, g, b }: Rgb,
-        opacity: f32,
-        blur: f32,
-    ) -> Result<()> {
+    fn halo(&self, drawing: &Drawing, Rgb { r, g, b }: Rgb, opacity: f32, blur: f32) -> Result<()> {
         // SAFETY: Los valores se copian; el efecto vive durante el dibujo.
         unsafe {
             let effect = self.context.CreateEffect(&CLSID_D2D1Shadow)?;
-            effect.SetInput(0, image, true);
+            effect.SetInput(0, &drawing.image, true);
             effect.SetValue(
                 D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
                 D2D1_PROPERTY_TYPE_UNKNOWN,
-                &(blur * self.scale).to_ne_bytes(),
+                &(blur * self.scale / drawing.zoom).to_ne_bytes(),
             )?;
             effect.SetValue(
                 D2D1_SHADOW_PROP_OPTIMIZATION.0 as u32,
@@ -140,13 +235,20 @@ impl Painter<'_> {
                 D2D1_PROPERTY_TYPE_UNKNOWN,
                 &bytes(&[r, g, b, opacity.min(1.0)]),
             )?;
+            let output = effect.GetOutput()?;
+            let mut before = Matrix3x2::default();
+            self.context.GetTransform(&mut before);
+            let place = Matrix3x2::translation(drawing.from.X, drawing.from.Y) * before;
+            self.context
+                .SetTransform(&(Matrix3x2::scale(drawing.zoom, drawing.zoom) * place));
             self.context.DrawImage(
-                &effect.GetOutput()?,
+                &output,
                 None,
                 None,
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
+            self.context.SetTransform(&before);
         }
         Ok(())
     }

@@ -27,13 +27,15 @@ use windows::{
 use crate::{
     events::{self, Source},
     habits::{self, Habits, Known, Reason},
-    panel::Looks,
 };
 
 const HISTORY_FILE: &str = "history";
 /// Windows no avisa de las instalaciones: al abrir el launcher se mira otra
 /// vez, pero no más a menudo que esto.
 const REFRESH: Duration = Duration::from_secs(60);
+
+/// Cada ajuste con sus valores: nombre, valor y si es el actual.
+pub type Looks = Vec<(Setting, Vec<(String, String, bool)>)>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Choice {
@@ -46,6 +48,7 @@ pub enum Choice {
     Set(Setting, String),
     ToggleMute,
     StartMenu,
+    Settings,
     EditConfig,
     Quit,
 }
@@ -282,9 +285,15 @@ fn commands(looks: Looks, own: &BTreeMap<String, String>) -> Vec<Entry> {
             Choice::StartMenu,
         ),
         Entry::command(
-            "Editar la configuración de Blazon",
-            "config ajustes",
+            "Ajustes de Blazon",
+            "config settings temas personalizar",
             '\u{E713}',
+            Choice::Settings,
+        ),
+        Entry::command(
+            "Editar la configuración de Blazon",
+            "config archivo",
+            '\u{E70F}',
             Choice::EditConfig,
         ),
         Entry::command(

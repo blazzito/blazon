@@ -4,13 +4,14 @@ use anyhow::Result;
 use blazon_core::Rect;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, POINT},
+        Foundation::{HINSTANCE, HWND, POINT, RECT},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetCursorPos, HWND_BOTTOM, HWND_TOPMOST, SW_SHOW,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP,
+            CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST,
+            SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP,
+            WS_SYSMENU,
         },
     },
     core::{PCWSTR, w},
@@ -28,6 +29,17 @@ impl Window {
     /// Puede tener el foco y recibir el teclado.
     pub fn focusable(instance: HINSTANCE, class: PCWSTR, rect: Rect) -> Result<Self> {
         Self::create(instance, class, rect, WINDOW_EX_STYLE(0))
+    }
+
+    /// Como la de cualquier programa: sale en la barra y en Alt+Tab.
+    pub fn independent(instance: HINSTANCE, class: PCWSTR, rect: Rect) -> Result<Self> {
+        Self::with_style(
+            instance,
+            class,
+            rect,
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+        )
     }
 
     /// Detrás de las demás ventanas, sobre el escritorio.
@@ -49,14 +61,24 @@ impl Window {
         rect: Rect,
         extra: WINDOW_EX_STYLE,
     ) -> Result<Self> {
-        let style = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | extra;
+        let extra = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | extra;
+        Self::with_style(instance, class, rect, extra, WS_POPUP)
+    }
+
+    fn with_style(
+        instance: HINSTANCE,
+        class: PCWSTR,
+        rect: Rect,
+        extra: WINDOW_EX_STYLE,
+        style: WINDOW_STYLE,
+    ) -> Result<Self> {
         // SAFETY: La clase se registró al arrancar.
         Ok(Self(unsafe {
             CreateWindowExW(
-                style,
+                extra,
                 class,
                 w!("Blazon"),
-                WS_POPUP,
+                style,
                 rect.left,
                 rect.top,
                 rect.width(),
@@ -112,6 +134,21 @@ impl Window {
         // SAFETY: Ventana propia.
         unsafe { SetWindowPos(self.0, Some(order), 0, 0, 0, 0, keep)? };
         Ok(())
+    }
+}
+
+/// Dónde está una ventana en la pantalla.
+pub fn area(hwnd: HWND) -> Rect {
+    let mut area = RECT::default();
+    // SAFETY: Estructura local; si la ventana no existe, queda vacía.
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut area);
+    }
+    Rect {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
     }
 }
 

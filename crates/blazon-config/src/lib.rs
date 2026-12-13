@@ -1,6 +1,7 @@
 //! Configuración de Blazon: `config.toml`, que edita el usuario, y `pins.toml` y
 //! `widgets.toml`, que escribe Blazon.
 
+mod edit;
 mod shortcut;
 mod widgets;
 
@@ -14,6 +15,10 @@ use blazon_core::{Edge, color::Rgb};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
+pub use edit::{
+    Change, ImportError, NameError, Origin, Scope, change, export_theme, import_theme,
+    remove_theme, rounded, save_theme_as, theme_origin,
+};
 pub use shortcut::Shortcut;
 pub use widgets::{
     ClockDesign, Design, MediaDesign, SystemDesign, Widget, WidgetKind, clamp_zoom, load_widgets,
@@ -73,6 +78,8 @@ pub struct Config {
     pub layout: String,
     /// Cómo se ve.
     pub theme: String,
+    /// Quién hizo el tema.
+    pub about: About,
     pub hide_windows_taskbar: bool,
     /// Qué se cambia en las ventanas de otros programas.
     pub windows: WindowFrames,
@@ -88,6 +95,13 @@ pub struct Config {
     pub widgets: WidgetStyle,
     #[serde(rename = "bar")]
     pub bars: Vec<Bar>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct About {
+    pub author: String,
+    pub description: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -340,6 +354,7 @@ impl Default for Config {
         Self {
             layout: DEFAULT_LAYOUT.into(),
             theme: DEFAULT_THEME.into(),
+            about: About::default(),
             hide_windows_taskbar: true,
             windows: WindowFrames::Full,
             position: Position::Auto,
@@ -361,7 +376,7 @@ impl Default for Colors {
             source: ColorSource::Wallpaper,
             mode: ColorMode::Auto,
             tint: 0.7,
-            variety: 1.0,
+            variety: 0.0,
             background: None,
             text: None,
             accent: None,
@@ -722,8 +737,12 @@ impl Library {
         let text = self
             .text(folder, name)
             .ok_or_else(|| format!("no existe {} {name:?}", self.what))?;
-        let (_, table) =
+        let (_, mut table) =
             parse(&text).map_err(|error| format!("{} {name:?}, {error}", self.what))?;
+        // También si el usuario lo ha copiado a mano en la carpeta.
+        if self.folder == THEMES.folder {
+            edit::keep_look(&mut table);
+        }
         Ok(table)
     }
 
@@ -792,33 +811,8 @@ pub fn choose(folder: &Path, setting: Setting, value: &str) -> io::Result<()> {
         Setting::Position => "position",
         Setting::Windows => "windows",
     };
-    write_whole(&file, &with_value(&text, name, value))
-}
-
-/// Cambia una clave de las que van antes de las secciones.
-fn with_value(text: &str, name: &str, value: &str) -> String {
-    let line = format!("{name} = {}", Value::String(value.to_owned()));
-    let mut found = false;
-    let mut in_section = false;
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|old| {
-            in_section |= old.trim_start().starts_with('[');
-            let is_it = old
-                .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == name);
-            if is_it && !in_section && !found {
-                found = true;
-                line.clone()
-            } else {
-                old.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        lines.insert(0, line);
-    }
-    lines.join("\n") + "\n"
+    let value = Value::String(value.to_owned());
+    write_whole(&file, &edit::with_key(&text, "", name, Some(&value)))
 }
 
 /// Escribe aparte y renombra: un corte a mitad no pierde el archivo.
@@ -853,10 +847,10 @@ mod tests {
     use super::*;
 
     /// Carpeta propia de cada prueba, que se borra al terminar.
-    struct Folder(PathBuf);
+    pub struct Folder(pub PathBuf);
 
     impl Folder {
-        fn new(name: &str, config: &str) -> Self {
+        pub fn new(name: &str, config: &str) -> Self {
             let folder = format!("blazon-test-{}-{name}", std::process::id());
             let folder = std::env::temp_dir().join(folder);
             fs::create_dir_all(folder.join(THEMES.folder)).unwrap();
@@ -926,8 +920,8 @@ mod tests {
     fn own_theme_files_are_found() {
         let folder = Folder::new("own", "theme = \"mio\"");
         assert!(Config::load(&folder.0).unwrap_err().contains("mio"));
-        fs::write(folder.0.join("themes/mio.toml"), "[[bar]]\nsize = 70").unwrap();
-        assert_eq!(Config::load(&folder.0).unwrap().bars[0].size, 70);
+        fs::write(folder.0.join("themes/mio.toml"), "[style]\nglow = 0.7").unwrap();
+        assert_eq!(Config::load(&folder.0).unwrap().style.glow, 0.7);
         assert_eq!(themes(&folder.0).last().unwrap(), "mio");
         fs::write(folder.0.join("themes/mio.toml"), "\n\nsise = 70").unwrap();
         let error = Config::load(&folder.0).unwrap_err();
@@ -940,13 +934,13 @@ mod tests {
 
     #[test]
     fn choosing_a_theme_keeps_the_rest_of_the_file() {
-        let changed = with_value(DEFAULT, "theme", "dock");
+        let changed = edit::with_key(DEFAULT, "", "theme", Some(&"dock".into()));
         assert_eq!(
             changed,
             DEFAULT.replace("theme = \"blazzito\"", "theme = \"dock\"")
         );
         assert_eq!(
-            with_value("[clock]\n", "theme", "dock"),
+            edit::with_key("[clock]\n", "", "theme", Some(&"dock".into())),
             "theme = \"dock\"\n[clock]\n"
         );
     }

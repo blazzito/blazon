@@ -1,17 +1,8 @@
 //! Un widget: su ventana, detrás de todas las demás, y su diseño.
 
 use anyhow::Result;
-use blazon_config::{
-    ClockDesign, Design, MediaDesign, SystemDesign, Widget as Config, WidgetFrame, WidgetKind,
-    WidgetStyle, clamp_zoom,
-};
-use blazon_core::{
-    Rect,
-    color::{Palette, Rgb},
-    input::TextInput,
-    scale,
-    tilt::Tilt,
-};
+use blazon_config::{Widget as Config, WidgetFrame, WidgetKind, WidgetStyle, clamp_zoom};
+use blazon_core::{Rect, color::Palette, input::TextInput, scale, tilt::Tilt};
 use blazon_win::{clipboard, desktop, monitors::Monitor};
 use windows::{
     Graphics::SizeInt32,
@@ -27,19 +18,20 @@ use windows::{
     },
 };
 
-use super::Shared;
+use super::{
+    Shared,
+    face::{self, Face},
+};
 use crate::{
     WIDGET_CLASS,
     blur::{Backdrop, Blur},
-    clock,
     events::Key,
     panel::{
         content::{self, Card, Command, Row},
         view::{self, Frame, HitAction, Layout},
     },
-    render::{Canvas, Font, Gpu, Painter},
+    render::{Canvas, Font, Gpu},
     state::State,
-    surface,
     window::Window,
 };
 
@@ -48,12 +40,6 @@ use crate::{
 const GRID: i32 = 8;
 const CLOSE: i32 = 24;
 const MEMO_MIN: i32 = 96;
-/// Sin caja, sitio alrededor para la luz y la sombra.
-const HALO: i32 = 22;
-/// Lo que se añade debajo para la base de cada marco.
-const BASE: i32 = 30;
-const FLOOR: i32 = 56;
-const STRIPES: i32 = 18;
 /// Cuánto más lejos queda el borde lejano de un widget muy girado.
 const DEPTH: f32 = 0.42;
 /// Un texto pegado más largo se corta.
@@ -224,12 +210,7 @@ impl Widget {
         let width = self.width();
         self.layout = Layout::new(cards.clone(), width, self.dpi(), self.frame());
         self.hover = self.hover.filter(|&index| index < self.layout.hits.len());
-        let base = match self.style.frame {
-            WidgetFrame::Projection => self.px(BASE),
-            WidgetFrame::Horizon => self.px(FLOOR),
-            WidgetFrame::Stripes => self.px(STRIPES),
-            WidgetFrame::Card | WidgetFrame::None | WidgetFrame::Rules => 0,
-        };
+        let base = self.px(face::base(self.style.frame));
         self.place(gpu, (width, self.layout.height + base))?;
         self.draw(gpu, state, editing)?;
         self.drawn = Some(Drawn {
@@ -284,70 +265,24 @@ impl Widget {
         })
     }
 
+    /// Con otro aspecto, en la misma ventana.
+    pub fn restyle(&mut self, style: &WidgetStyle) {
+        self.style = style.clone();
+        self.drawn = None;
+    }
+
     /// Pasa al siguiente diseño de su clase.
     pub fn change_design(&mut self) {
         self.config.design = (self.config.design + 1) % self.config.kind.designs();
         self.drawn = None;
     }
 
-    fn clock(&self, shared: &Shared) -> Card {
-        let (time, date) = (shared.time.clone(), clock::long_date());
-        let row = match self.style.clock.after(self.config.design) {
-            ClockDesign::Ring => Row::Dial {
-                time,
-                date: short_date(),
-                minute: u32::from(clock::now().wMinute),
-            },
-            ClockDesign::Sun => Row::Sun {
-                time,
-                date: short_date(),
-            },
-            ClockDesign::Hands => Row::Hands {
-                hour: u32::from(clock::now().wHour),
-                minute: u32::from(clock::now().wMinute),
-                date: short_date(),
-            },
-            ClockDesign::Digits if self.is_bare() => Row::Digits { time, date },
-            ClockDesign::Digits => Row::Clock { time, date },
-        };
-        content::card("", 0.0, vec![row])
-    }
-
     fn cards(&self, gpu: &Gpu, shared: &Shared) -> Vec<Card> {
         vec![match self.config.kind {
-            WidgetKind::Clock => self.clock(shared),
-            WidgetKind::Media => match (&shared.media, self.media_design()) {
-                (Some(media), MediaDesign::Cover) => {
-                    content::card("", 0.85, vec![Row::Cover(media.clone())])
-                }
-                (media, _) => content::media(media.as_ref()),
-            },
             WidgetKind::Calendar => content::month(self.month),
-            WidgetKind::System => match self.system_design() {
-                SystemDesign::Bars => content::system(shared.usage),
-                SystemDesign::Arcs => {
-                    let row = Row::Arcs(content::gauges(shared.usage));
-                    content::card("Sistema", 0.4, vec![row])
-                }
-                SystemDesign::Rings => {
-                    let row = Row::Rings(content::gauges(shared.usage));
-                    content::card("Sistema", 0.4, vec![row])
-                }
-            },
             WidgetKind::Note => content::card("Nota", 0.15, vec![self.memo(gpu)]),
+            kind => face::card(kind, &self.style, self.config.design, shared),
         }]
-    }
-
-    fn media_design(&self) -> MediaDesign {
-        self.style.media.after(self.config.design)
-    }
-
-    fn system_design(&self) -> SystemDesign {
-        self.style.system.after(self.config.design)
-    }
-
-    fn is_bare(&self) -> bool {
-        self.style.frame != WidgetFrame::Card
     }
 
     fn memo(&self, gpu: &Gpu) -> Row {
@@ -380,13 +315,15 @@ impl Widget {
         gpu.draw(&self.canvas, self.scale(), |painter| {
             let whole = self.whole();
             let radius = self.px(self.style.radius) as f32;
-            let hover = self.hover.filter(|_| !editing);
-            if self.is_bare() {
-                self.draw_bare(gpu, painter, state, hover)?;
-            } else {
-                surface::floating(painter, whole, radius, opacity, palette, &state.style)?;
-                self.layout.draw(gpu, painter, state, 0, hover)?;
+            Face {
+                gpu,
+                layout: &self.layout,
+                style: &self.style,
+                size: (self.rect.width(), self.rect.height()),
+                dpi: self.dpi(),
+                opacity,
             }
+            .draw(painter, state.skin(), self.hover.filter(|_| !editing))?;
             if !editing {
                 return Ok(());
             }
@@ -397,148 +334,6 @@ impl Widget {
             painter.fill(close, close.height() as f32 / 2.0, palette.attention, 1.0)?;
             painter.label("✕", Font::Badge, close, palette.on_attention(), 1.0)
         })
-    }
-
-    /// Sin caja: lo dibujado, con su luz y su sombra.
-    fn draw_bare(
-        &self,
-        gpu: &Gpu,
-        painter: &Painter,
-        state: &State,
-        hover: Option<usize>,
-    ) -> Result<()> {
-        let style = &state.style;
-        let palette = &state.palette;
-        let accent = palette.accent;
-        let light = surface::light(palette, style);
-        let whole = self.whole();
-        let projected = self.style.frame == WidgetFrame::Projection;
-        painter.scanned(style.scanlines, whole, || {
-            if projected {
-                self.draw_beam(painter, accent)?;
-            }
-            painter.lit(light, |painter| {
-                match self.style.frame {
-                    WidgetFrame::Projection => self.draw_base(painter, accent)?,
-                    WidgetFrame::Horizon => self.draw_floor(painter, palette)?,
-                    WidgetFrame::Stripes => self.draw_stripes(painter, palette)?,
-                    WidgetFrame::Rules => self.draw_rules(painter, accent)?,
-                    WidgetFrame::Card | WidgetFrame::None => {}
-                }
-                self.layout.draw(gpu, painter, state, 0, hover)
-            })
-        })
-    }
-
-    /// Centro y radios de la base de un holograma.
-    fn base(&self) -> ((f32, f32), (f32, f32)) {
-        let unit = self.scale();
-        let center = (
-            self.rect.width() as f32 / 2.0,
-            self.rect.height() as f32 - 20.0 * unit,
-        );
-        (center, (self.rect.width() as f32 * 0.27, 8.0 * unit))
-    }
-
-    fn draw_beam(&self, painter: &Painter, color: Rgb) -> Result<()> {
-        let ((x, y), (wide, _)) = self.base();
-        let edge = self.px(6) as f32;
-        painter.beam(
-            (x - wide, x + wide, y),
-            (edge, self.rect.width() as f32 - edge, 0.0),
-            color,
-            0.34,
-        )
-    }
-
-    fn draw_base(&self, painter: &Painter, color: Rgb) -> Result<()> {
-        let (center, (wide, high)) = self.base();
-        let unit = self.scale();
-        painter.ellipse(center, (wide, high), 1.6 * unit, color, 0.95)?;
-        painter.ellipse(center, (wide * 1.22, high * 1.35), unit, color, 0.3)?;
-        painter.ellipse(center, (wide * 0.62, high * 0.55), 0.0, color, 0.55)
-    }
-
-    /// Rejilla en perspectiva: las líneas de fuga salen del centro y las
-    /// horizontales se juntan al alejarse.
-    fn draw_floor(&self, painter: &Painter, palette: &Palette) -> Result<()> {
-        const FAN: i32 = 9;
-        const DEEP: i32 = 6;
-        let unit = self.scale();
-        let (line, glow) = (palette.second.unwrap_or(palette.accent), palette.accent);
-        let (left, right) = (10.0 * unit, self.rect.width() as f32 - 10.0 * unit);
-        let bottom = self.rect.height() as f32 - 8.0 * unit;
-        let top = bottom - (FLOOR - 10) as f32 * unit;
-        let middle = (left + right) / 2.0;
-        for step in -FAN..=FAN {
-            let part = step as f32 / FAN as f32;
-            let far = middle + part * (right - left) * 0.5;
-            let near = middle + part * (right - left) * 1.5;
-            // Las de los lados se salen: acaban donde acaba el suelo.
-            let end = near.clamp(left, right);
-            let share = if (near - far).abs() < 0.01 {
-                1.0
-            } else {
-                (end - far) / (near - far)
-            };
-            let foot = (end, top + (bottom - top) * share);
-            painter.line((far, top), foot, unit, line, 0.6)?;
-        }
-        for step in 1..=DEEP {
-            let part = (step as f32 / DEEP as f32).powf(1.9);
-            let y = top + (bottom - top) * part;
-            painter.line((left, y), (right, y), unit, line, 0.35 + part * 0.4)?;
-        }
-        painter.line((left, top), (right, top), 2.0 * unit, glow, 1.0)
-    }
-
-    /// Tres franjas, cada una más corta que la de arriba.
-    fn draw_stripes(&self, painter: &Painter, palette: &Palette) -> Result<()> {
-        let end = palette.second.unwrap_or(palette.accent);
-        let cool = Rgb::from_bytes(0x35, 0xD6, 0xD0);
-        let bottom = self.rect.height() - self.px(STRIPES + 6);
-        let side = self.px(HALO + 10);
-        for (index, color) in (0..).zip([end, palette.accent, cool]) {
-            let top = bottom + self.px(7) * index;
-            let short = self.px(26) * index;
-            let stripe = Rect {
-                left: side + short,
-                top,
-                right: self.rect.width() - side - short,
-                bottom: top + self.px(3),
-            };
-            painter.fill(stripe, self.px(2) as f32, color, 0.95)?;
-        }
-        Ok(())
-    }
-
-    /// Una línea arriba y otra abajo, con un rombo en medio.
-    fn draw_rules(&self, painter: &Painter, color: Rgb) -> Result<()> {
-        let unit = self.scale();
-        let width = self.rect.width() as f32;
-        let (middle, half) = (width / 2.0, width * 0.34);
-        let (gap, gem) = (10.0 * unit, 3.5 * unit);
-        for y in [11.0 * unit, self.rect.height() as f32 - 11.0 * unit] {
-            for side in [-1.0, 1.0] {
-                let (from, to) = (middle + gap * side, middle + half * side);
-                painter.line((from, y), (to, y), unit, color, 0.8)?;
-                painter.line(
-                    (middle, y - gem),
-                    (middle + gem * side, y),
-                    unit,
-                    color,
-                    1.0,
-                )?;
-                painter.line(
-                    (middle, y + gem),
-                    (middle + gem * side, y),
-                    unit,
-                    color,
-                    1.0,
-                )?;
-            }
-        }
-        Ok(())
     }
 
     /// Sin salirse de su monitor.
@@ -636,7 +431,7 @@ impl Widget {
             HitAction::Run(Command::Month(months)) => self.month += months,
             HitAction::Run(command) => return Some(command),
             HitAction::Write => self.write(gpu, x - hit.area.left, y - hit.area.top),
-            HitAction::Slide { .. } | HitAction::Tray(_) => {}
+            HitAction::Slide { .. } | HitAction::Tray(_) | HitAction::Edit(_) => {}
         }
         None
     }
@@ -765,27 +560,11 @@ impl Widget {
     }
 
     fn width(&self) -> i32 {
-        let design = self.config.design;
-        let content = match self.config.kind {
-            WidgetKind::Clock => match self.style.clock.after(design) {
-                ClockDesign::Ring | ClockDesign::Hands => 256,
-                ClockDesign::Sun => 280,
-                ClockDesign::Digits if self.is_bare() => 420,
-                ClockDesign::Digits => 320,
-            },
-            WidgetKind::Media => match self.media_design() {
-                MediaDesign::Cover => 240,
-                MediaDesign::Row => 340,
-            },
-            WidgetKind::Note => 260,
-            WidgetKind::Calendar => 296,
-            WidgetKind::System => match self.system_design() {
-                SystemDesign::Bars => 260,
-                SystemDesign::Arcs => 340,
-                SystemDesign::Rings => 312,
-            },
-        };
-        self.px(content + self.frame().padding * 2)
+        self.px(face::width(
+            self.config.kind,
+            &self.style,
+            self.config.design,
+        ))
     }
 
     fn memo_width(&self) -> i32 {
@@ -793,11 +572,7 @@ impl Widget {
     }
 
     fn frame(&self) -> Frame {
-        Frame {
-            padding: if self.is_bare() { HALO } else { 0 },
-            radius: self.style.radius,
-            bare: self.is_bare(),
-        }
+        face::frame(&self.style)
     }
 
     /// El tamaño elegido se aplica como si el monitor tuviera otra escala.
@@ -821,10 +596,6 @@ const fn sized(left: i32, top: i32, (width, height): (i32, i32)) -> Rect {
         right: left + width,
         bottom: top + height,
     }
-}
-
-fn short_date() -> String {
-    clock::format_date("ddd d MMM", clock::today())
 }
 
 /// DirectWrite cuenta en unidades UTF-16.

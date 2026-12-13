@@ -10,7 +10,7 @@ use blazon_win::{
 };
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::HMONITOR};
 
-use crate::panel::Looks;
+use crate::surface::Skin;
 
 pub struct State {
     pub palette: Palette,
@@ -32,8 +32,6 @@ pub struct State {
     pub tray: Vec<TrayIcon>,
     /// Ventanas que piden atención.
     pub flashing: Vec<HWND>,
-    /// Temas y distribuciones. Se actualizan al enseñarlos.
-    pub looks: Looks,
     pub config_error: Option<String>,
     /// Por qué no funciona el atajo del launcher.
     pub shortcut_error: Option<String>,
@@ -62,6 +60,13 @@ pub struct Tile<'a> {
 }
 
 impl State {
+    pub const fn skin(&self) -> Skin<'_> {
+        Skin {
+            palette: &self.palette,
+            style: &self.style,
+        }
+    }
+
     /// Lo que el usuario debe saber sobre su configuración.
     pub fn warning(&self) -> Option<&str> {
         let error = self.config_error.as_ref();
@@ -199,7 +204,6 @@ mod tests {
             overlays: HashMap::new(),
             tray: Vec::new(),
             flashing: Vec::new(),
-            looks: Vec::new(),
             config_error: None,
             shortcut_error: None,
         }

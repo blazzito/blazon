@@ -11,7 +11,7 @@ use std::{
 };
 
 use blazon_win::{
-    media::{Media, Player},
+    media::{Media, MediaCommand, Player},
     wireless::{self, Wireless},
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -26,6 +26,10 @@ pub enum Request {
     Media,
     /// Aviso del reproductor. Solo se responde si de verdad hay algo nuevo.
     MediaChanged,
+    /// Una orden para lo que se está enseñando.
+    MediaCommand(MediaCommand),
+    /// Enseñar otra de las aplicaciones que reproducen algo.
+    MediaTurn(i32),
     Wireless,
     Do(Box<dyn FnOnce() + Send>),
     Stop,
@@ -74,6 +78,18 @@ impl Worker {
                         last.clone_from(&now);
                         Reply::Media(now)
                     }
+                    Request::MediaCommand(command) => {
+                        if let Some(player) = &player {
+                            player.send(command);
+                        }
+                        continue;
+                    }
+                    Request::MediaTurn(steps) => {
+                        if let Some(player) = &mut player {
+                            player.turn(steps);
+                        }
+                        continue;
+                    }
                     Request::Media => {
                         queued.store(false, Ordering::Release);
                         if player.is_none() {
@@ -111,6 +127,14 @@ impl Worker {
     /// Pide los datos otra vez, si no se están esperando ya.
     pub fn refresh(&mut self, request: Request) {
         if self.waiting == 0 && self.requests.send(request).is_ok() {
+            self.waiting += 1;
+        }
+    }
+
+    /// Da una orden y después lee lo que suena, para ver el resultado.
+    pub fn media(&mut self, order: Request) {
+        let _ = self.requests.send(order);
+        if self.requests.send(Request::Media).is_ok() {
             self.waiting += 1;
         }
     }

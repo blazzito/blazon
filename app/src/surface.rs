@@ -14,6 +14,13 @@ const PLAIN_BORDER: f32 = 0.12;
 /// Lo que se apagan las líneas de escaneo en un fondo, para poder leer encima.
 const FAINT: f32 = 0.14;
 
+/// Con qué se dibuja: colores y estilo.
+#[derive(Clone, Copy)]
+pub struct Skin<'a> {
+    pub palette: &'a Palette,
+    pub style: &'a Style,
+}
+
 /// Algo suelto en la pantalla: panel, buscador o barra separada del borde.
 pub fn floating(
     painter: &Painter,

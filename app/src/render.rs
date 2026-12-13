@@ -34,7 +34,11 @@ use windows::{
                 ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
             },
             Direct3D::D3D_DRIVER_TYPE_WARP,
-            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+            Direct3D11::{
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
+                D3D11CreateDevice,
+            },
             DirectComposition::{
                 DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface,
                 IDCompositionTarget, IDCompositionVisual2,
@@ -58,7 +62,7 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
-pub use light::{Arc, Light};
+pub use light::{Arc, Drawing, Light};
 
 use crate::icons::{Icons, Lookup};
 
@@ -94,6 +98,17 @@ pub enum Font {
     // Centrados, con puntos suspensivos si no caben.
     Name,
     Caption,
+    /// Opción de los ajustes.
+    Choice,
+}
+
+/// Una letra cualquiera, para enseñarla.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Family {
+    pub name: String,
+    /// De 100 a 900.
+    pub weight: i32,
+    pub italic: bool,
 }
 
 impl Font {
@@ -116,6 +131,7 @@ impl Font {
             Self::Reading => 24.0,
             Self::Name => 16.0,
             Self::Caption => 12.0,
+            Self::Choice => 13.0,
         }
     }
 
@@ -178,7 +194,8 @@ impl Gpu {
                 None,
                 D3D_DRIVER_TYPE_WARP,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut d3d),
@@ -306,6 +323,24 @@ impl Gpu {
             canvas.visual.SetEffect(&effect)?;
         }
         Ok(())
+    }
+
+    /// Si Windows tiene instalada esa letra.
+    pub fn has_font(&self, name: &str) -> bool {
+        let mut collection = None;
+        let (mut index, mut exists) = (0, BOOL::default());
+        // SAFETY: Variables locales.
+        unsafe {
+            let found = self
+                .write
+                .GetSystemFontCollection(&mut collection, false)
+                .is_ok();
+            if let (true, Some(collection)) = (found, collection) {
+                let name = HSTRING::from(name);
+                let _ = collection.FindFamilyName(&name, &mut index, &mut exists);
+            }
+        }
+        exists.as_bool()
     }
 
     /// Recoge los iconos que han terminado de cargar.
@@ -438,7 +473,7 @@ impl Gpu {
                 font.size() * scale,
                 w!(""),
             )?;
-            if font.is_leading() || matches!(font, Font::Name | Font::Caption) {
+            if font.is_leading() || matches!(font, Font::Name | Font::Caption | Font::Choice) {
                 // Lo que no cabe acaba en puntos suspensivos.
                 let sign = self.write.CreateEllipsisTrimmingSign(&format)?;
                 let trimming = DWRITE_TRIMMING {
@@ -465,6 +500,32 @@ impl Painter<'_> {
     /// De píxeles lógicos a físicos.
     pub fn px(&self, logical: i32) -> i32 {
         (logical as f32 * self.scale).round() as i32
+    }
+
+    /// Dibuja con otro origen y otra escala.
+    pub fn placed(
+        &self,
+        (x, y): (i32, i32),
+        scale: f32,
+        paint: impl FnOnce(&Painter) -> Result<()>,
+    ) -> Result<()> {
+        let mut before = Matrix3x2::default();
+        // SAFETY: Variable local; el origen se devuelve aunque `paint` falle.
+        unsafe {
+            self.context.GetTransform(&mut before);
+            self.context.SetTransform(&Matrix3x2 {
+                M31: before.M31 + x as f32,
+                M32: before.M32 + y as f32,
+                ..before
+            });
+            let painted = paint(&Painter {
+                gpu: self.gpu,
+                context: self.context.clone(),
+                scale,
+            });
+            self.context.SetTransform(&before);
+            painted
+        }
     }
 
     pub fn fill(&self, area: Rect, radius: f32, color: Rgb, opacity: f32) -> Result<()> {
@@ -687,6 +748,44 @@ impl Painter<'_> {
         Ok(())
     }
 
+    /// Un texto corto y centrado con una letra que no es la del tema.
+    pub fn sample(
+        &self,
+        text: &str,
+        family: &Family,
+        size: f32,
+        area: Rect,
+        color: Rgb,
+    ) -> Result<()> {
+        let brush = self.brush(color, 1.0)?;
+        let name = HSTRING::from(family.name.as_str());
+        let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: Igual que en `fill`; los textos viven durante la llamada.
+        unsafe {
+            let format = self.gpu.write.CreateTextFormat(
+                &name,
+                None,
+                DWRITE_FONT_WEIGHT(family.weight),
+                slant(family.italic),
+                DWRITE_FONT_STRETCH_NORMAL,
+                size * self.scale,
+                w!(""),
+            )?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            self.context.DrawText(
+                &text,
+                &format,
+                &rect_f(area),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
     fn brush(&self, Rgb { r, g, b }: Rgb, a: f32) -> Result<ID2D1SolidColorBrush> {
         // SAFETY: El color es local y se copia.
         Ok(unsafe {
@@ -734,12 +833,16 @@ fn display(style: &Style) -> (HSTRING, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
     (
         style.display.as_str().into(),
         DWRITE_FONT_WEIGHT(style.display_weight),
-        if style.display_italic {
-            DWRITE_FONT_STYLE_ITALIC
-        } else {
-            DWRITE_FONT_STYLE_NORMAL
-        },
+        slant(style.display_italic),
     )
+}
+
+const fn slant(italic: bool) -> DWRITE_FONT_STYLE {
+    if italic {
+        DWRITE_FONT_STYLE_ITALIC
+    } else {
+        DWRITE_FONT_STYLE_NORMAL
+    }
 }
 
 const fn matrix(rows: [[f32; 4]; 4]) -> Matrix4x4 {

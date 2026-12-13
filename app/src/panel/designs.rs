@@ -402,6 +402,7 @@ impl Look<'_> {
                 self.painter.glyph('\u{E8D6}', picture, self.tone)?;
             }
         }
+        self.places(media, picture)?;
         if self.style.brackets {
             let around = picture.inset(-self.px(6));
             self.painter.brackets(around, self.px(18), self.tone, 0.9)?;
@@ -416,6 +417,44 @@ impl Look<'_> {
         self.painter
             .label(&media.artist, Font::Caption, line(31, 18), self.tone, 1.0)?;
         self.media_buttons(media, self.layout.cover_buttons(area))
+    }
+
+    /// Un punto por aplicación que reproduce algo, al pie de la carátula: con la
+    /// rueda se pasa de una a otra.
+    pub fn places(&self, media: &Media, cover: Rect) -> Result<()> {
+        let (place, count) = media.place;
+        if count < 2 {
+            return Ok(());
+        }
+        let (dot, gap) = (self.px(5).max(2), self.px(4).max(2));
+        let width = count as i32 * (dot + gap) + gap;
+        let left = cover.left + (cover.width() - width) / 2;
+        let bottom = cover.bottom - self.px(4);
+        let back = Rect {
+            left,
+            top: bottom - dot - gap * 2,
+            right: left + width,
+            bottom,
+        };
+        let radius = back.height() as f32 / 2.0;
+        let dark = Rgb::from_bytes(0, 0, 0);
+        self.painter.fill(back, radius, dark, 0.55)?;
+        for index in 0..count {
+            let left = back.left + gap + index as i32 * (dot + gap);
+            let area = Rect {
+                left,
+                top: back.top + gap,
+                right: left + dot,
+                bottom: back.top + gap + dot,
+            };
+            let (color, opacity) = if index == place {
+                (self.tone, 1.0)
+            } else {
+                (Rgb::from_bytes(255, 255, 255), 0.5)
+            };
+            self.painter.fill(area, dot as f32 / 2.0, color, opacity)?;
+        }
+        Ok(())
     }
 
     /// Botones de control; las zonas son las mismas que se dibujan.

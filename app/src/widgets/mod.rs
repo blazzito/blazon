@@ -4,6 +4,7 @@
 //! sistema a la vista, una consulta cada cinco segundos. Lo que tapan otras
 //! ventanas no se dibuja ni se consulta.
 
+pub mod face;
 mod widget;
 
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use anyhow::Result;
 use blazon_config::{Widget as Config, WidgetKind, WidgetStyle, load_widgets, save_widgets};
 use blazon_core::Rect;
 use blazon_win::{
-    media::{self, Media},
+    media::Media,
     monitors::Monitor,
     system::{Meter, Usage},
 };
@@ -39,12 +40,15 @@ const SAVE_MS: u32 = 1500;
 /// Separación al colocar uno nuevo, en píxeles lógicos.
 const SPACING: i32 = 24;
 
+/// Puntos que debe moverse el procesador para enseñarlo.
+const NOTABLE: u32 = 3;
+
 /// Datos que comparten los widgets.
 #[derive(Default)]
-struct Shared {
-    time: String,
-    media: Option<Media>,
-    usage: Usage,
+pub struct Shared {
+    pub time: String,
+    pub media: Option<Media>,
+    pub usage: Usage,
 }
 
 pub struct Widgets {
@@ -124,6 +128,13 @@ impl Widgets {
         }
         self.follow_media();
         Ok(())
+    }
+
+    /// Cambia su aspecto sin crear de nuevo las ventanas.
+    pub fn restyle(&mut self, style: &WidgetStyle) {
+        for widget in &mut self.list {
+            widget.restyle(style);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -221,7 +232,12 @@ impl Widgets {
                 widget.sampling = false;
                 events::stop_tick(hwnd);
             } else {
+                let before = self.shared.usage.cpu;
                 self.shared.usage = self.meter.read();
+                // Sube y baja un poco sin parar: no merece un redibujado.
+                if self.shared.usage.cpu.abs_diff(before) < NOTABLE {
+                    self.shared.usage.cpu = before;
+                }
             }
         } else {
             events::stop_tick(hwnd);
@@ -352,18 +368,26 @@ impl Widgets {
         if let Some(Command::Media(command)) = widget.click(gpu, x, y)
             && let Some(worker) = &mut self.worker
         {
-            worker.run(move || media::send(command), Request::Media);
+            worker.media(Request::MediaCommand(command));
         }
         false
     }
 
-    /// La rueda cambia el tamaño, solo en edición.
+    /// En edición, la rueda cambia el tamaño. Si no, pasa entre las aplicaciones
+    /// que reproducen algo.
     pub fn wheel(&mut self, hwnd: HWND, notches: i32) {
         if self.editing
             && let Some(widget) = self.find(hwnd)
         {
             widget.resize(notches);
             self.save();
+        } else if !self.editing
+            && self
+                .find(hwnd)
+                .is_some_and(|widget| widget.config.kind == WidgetKind::Media)
+            && let Some(worker) = &mut self.worker
+        {
+            worker.media(Request::MediaTurn(-notches));
         }
     }
 

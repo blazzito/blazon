@@ -1,17 +1,23 @@
 //! El shell: une configuración, servicios y barras.
 
-use std::{collections::HashMap, path::PathBuf, thread};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::mpsc::{Receiver, Sender, channel},
+    thread,
+};
 
 use anyhow::Result;
 use blazon_config::{
-    CONFIG_FILE, Config, EdgeName, Position, Setting, WidgetKind, WindowFrames, choose, layouts,
-    load_pins, save_pins, themes,
+    CONFIG_FILE, Change, Config, EdgeName, ImportError, NameError, Position, Setting, WidgetKind,
+    WindowFrames, change, choose, export_theme, import_theme, layouts, load_pins, remove_theme,
+    save_pins, save_theme_as, theme_origin, themes,
 };
 use blazon_core::{Edge, Rect, until_next_minute};
 use blazon_win::{
     appearance, apps,
     badges::Badges,
-    clipboard, desktops,
+    clipboard, desktops, dialogs,
     frames::{Frames, Look},
     hotkey::{Hotkey, Modifiers, WindowsKey},
     keys,
@@ -33,7 +39,7 @@ use windows::Win32::{
 use crate::{
     bar::{Bar, Place},
     blur::Blur,
-    catalog::{Catalog, Choice, Found},
+    catalog::{Catalog, Choice, Found, Looks},
     clock,
     corners::Corners,
     events::{
@@ -45,8 +51,9 @@ use crate::{
     log,
     menu::{self, Entry},
     modules::Action,
-    panel::{self, Anchor, Kind, Looks, Panel, Target},
-    render::Gpu,
+    panel::{self, Anchor, Kind, Panel, Target, controls::Sample},
+    render::{Family, Gpu},
+    settings::{self, Act, Facts, Settings},
     state::State,
     theme::Theme,
     widgets::Widgets,
@@ -56,7 +63,50 @@ use crate::{
 /// Filas que avanza el launcher con cada muesca de la rueda.
 const WHEEL_ROWS: i32 = 3;
 
+/// Letras entre las que se puede elegir, si están instaladas.
+const TEXT_FONTS: [&str; 12] = [
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "Bahnschrift",
+    "Sitka Text",
+    "Aptos",
+    "Calibri",
+    "Candara",
+    "Corbel",
+    "Trebuchet MS",
+    "Verdana",
+    "Georgia",
+    "Cascadia Mono",
+];
+const DISPLAY_FONTS: [&str; 14] = [
+    "Segoe UI Variable Display",
+    "Segoe UI Black",
+    "Bahnschrift",
+    "Sitka Display",
+    "Impact",
+    "Franklin Gothic Medium",
+    "Georgia",
+    "Constantia",
+    "Candara",
+    "Trebuchet MS",
+    "Cascadia Mono",
+    "Consolas",
+    "Gabriola",
+    "Ink Free",
+];
+
+/// Archivo elegido para un tema.
+enum Picked {
+    Import(PathBuf),
+    /// Cuál y adónde.
+    Export(String, PathBuf),
+}
+
 pub struct Shell {
+    settings: Option<Settings>,
+    /// Falta dibujar lo último que ha pasado en los ajustes.
+    settings_changed: bool,
+    picked: (Sender<Picked>, Receiver<Picked>),
     launcher: Option<Launcher>,
     panel: Option<Panel>,
     indicator: Option<Indicator>,
@@ -127,13 +177,15 @@ impl Shell {
             overlays: HashMap::new(),
             tray: Vec::new(),
             flashing: Vec::new(),
-            looks: Vec::new(),
             config_error,
             shortcut_error: None,
         };
         state.set_windows(tasks.list());
 
         let mut shell = Self {
+            settings: None,
+            settings_changed: false,
+            picked: channel(),
             launcher: None,
             panel: None,
             indicator: None,
@@ -199,6 +251,12 @@ impl Shell {
             panel.draw(&self.gpu, &self.state)?;
         }
         self.panel_changed = false;
+        if self.settings_changed
+            && let Some(settings) = &mut self.settings
+        {
+            settings.draw(&self.gpu, &self.state.time)?;
+        }
+        self.settings_changed = false;
         if changed || self.widgets_changed {
             self.widgets.refresh(&self.gpu, &self.state)?;
         }
@@ -210,7 +268,11 @@ impl Shell {
     /// Devuelve si ha cambiado lo que muestran las barras.
     fn react(&mut self, event: Event) -> Result<bool> {
         Ok(match event {
-            Event::Clock => self.update_clock(),
+            Event::Clock => {
+                let changed = self.update_clock();
+                self.settings_changed |= changed;
+                changed
+            }
             Event::Displays => {
                 if monitors::all() == self.monitors {
                     for bar in &mut self.bars {
@@ -298,6 +360,13 @@ impl Shell {
                 }
                 false
             }
+            Event::Files => {
+                let picked: Vec<Picked> = self.picked.1.try_iter().collect();
+                for file in picked {
+                    self.receive_file(file);
+                }
+                false
+            }
             Event::Tick(hwnd) => {
                 if let Some(panel) = self.panel_at(hwnd) {
                     panel.tick();
@@ -318,6 +387,9 @@ impl Shell {
                 if let Some(panel) = self.panel_at(hwnd) {
                     let outcome = panel.press(x, y);
                     self.finish_panel(outcome)?;
+                } else if let Some(settings) = self.settings_at(hwnd) {
+                    let outcome = settings.press(x, y);
+                    self.finish_settings(outcome)?;
                 } else {
                     self.widgets.press(hwnd, x, y);
                 }
@@ -327,6 +399,9 @@ impl Shell {
                 if let Some(launcher) = &mut self.launcher {
                     launcher.text(&self.catalog, letter);
                     self.launcher_changed = true;
+                } else if let Some(settings) = self.focused_settings() {
+                    settings.text(letter);
+                    self.settings_changed = true;
                 } else {
                     self.widgets.text(letter);
                     self.widgets_changed = true;
@@ -336,10 +411,13 @@ impl Shell {
             Event::Key(key) => {
                 if let Some(launcher) = &mut self.launcher {
                     let outcome = launcher.key(&self.catalog, key);
-                    self.finish(outcome);
+                    self.finish(outcome)?;
                 } else if let Some(panel) = &mut self.panel {
                     let outcome = panel.key(key);
                     self.finish_panel(outcome)?;
+                } else if let Some(settings) = self.focused_settings() {
+                    let outcome = settings.key(key);
+                    self.finish_settings(outcome)?;
                 } else {
                     self.widgets.key(&self.gpu, key);
                     self.widgets_changed = true;
@@ -351,6 +429,8 @@ impl Shell {
                     self.close_launcher();
                 } else if self.panel_at(hwnd).is_some() {
                     self.close_panel()?;
+                } else if self.settings_at(hwnd).is_some() {
+                    self.close_settings();
                 } else if self.widgets.has(hwnd) {
                     self.widgets.dismiss(hwnd);
                     self.widgets_changed = true;
@@ -361,11 +441,25 @@ impl Shell {
                 if appearance::has_transparency() != self.blur.is_some() {
                     self.rebuild()?;
                 }
-                self.update_palette()?
+                let changed = self.update_palette()?;
+                if changed {
+                    self.update_settings();
+                }
+                changed
+            }
+            Event::Unheld(hwnd) => {
+                if self.settings_at(hwnd).is_some_and(Settings::cancel_drag) {
+                    self.gpu.set_fonts(&self.config.style);
+                    self.update_settings();
+                }
+                false
             }
             Event::Place(hwnd) => {
                 if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.place(&self.gpu, &self.state)?;
+                } else if let Some(settings) = &mut self.settings {
+                    settings.rescale(&self.gpu)?;
+                    self.settings_changed = true;
                 }
                 false
             }
@@ -375,6 +469,10 @@ impl Shell {
                 } else if let Some(panel) = self.panel_at(hwnd) {
                     if let Some(outcome) = panel.pointer(Some((x, y))) {
                         self.finish_panel(outcome)?;
+                    }
+                } else if let Some(settings) = self.settings_at(hwnd) {
+                    if let Some(outcome) = settings.pointer(Some((x, y))) {
+                        self.finish_settings(outcome)?;
                     }
                 } else if self.widgets.has(hwnd) {
                     self.widgets.pointer(hwnd, Some((x, y)), &self.monitors)?;
@@ -387,6 +485,8 @@ impl Shell {
             Event::PointerLeft(hwnd) => {
                 if let Some(panel) = self.panel_at(hwnd) {
                     self.panel_changed |= panel.pointer(None).is_some();
+                } else if let Some(settings) = self.settings_at(hwnd) {
+                    self.settings_changed |= settings.pointer(None).is_some();
                 } else if self.widgets.has(hwnd) {
                     self.widgets.pointer(hwnd, None, &self.monitors)?;
                     self.widgets_changed = true;
@@ -411,12 +511,19 @@ impl Shell {
             Event::Click(hwnd, button, x, y) if self.launcher_at(hwnd).is_some() => {
                 if let (Button::Left, Some(launcher)) = (button, &mut self.launcher) {
                     let outcome = launcher.click(x, y);
-                    self.finish(outcome);
+                    self.finish(outcome)?;
                 }
                 false
             }
             Event::Click(hwnd, button, x, y) if self.panel_at(hwnd).is_some() => {
                 self.click_panel(button, x, y)?;
+                false
+            }
+            Event::Click(hwnd, button, x, y) if self.settings_at(hwnd).is_some() => {
+                if let (Button::Left, Some(settings)) = (button, &mut self.settings) {
+                    let outcome = settings.click(x, y);
+                    self.finish_settings(outcome)?;
+                }
                 false
             }
             Event::Click(hwnd, button, x, y) if self.widgets.has(hwnd) => {
@@ -496,9 +603,6 @@ impl Shell {
     }
 
     fn show_panel(&mut self, kind: Kind, anchor: Anchor) -> Result<()> {
-        if kind == Kind::Looks {
-            self.state.looks = self.looks();
-        }
         self.panel = Some(Panel::open(
             &self.gpu,
             self.blur.as_ref(),
@@ -511,10 +615,284 @@ impl Shell {
         Ok(())
     }
 
+    fn settings_at(&mut self, hwnd: HWND) -> Option<&mut Settings> {
+        self.settings.as_mut().filter(|open| open.hwnd() == hwnd)
+    }
+
+    fn focused_settings(&mut self) -> Option<&mut Settings> {
+        self.settings.as_mut().filter(|open| open.has_focus())
+    }
+
+    /// En el monitor del puntero, o donde ya estén.
+    fn open_settings(&mut self) -> Result<()> {
+        if self.settings.is_none() {
+            let monitor = self
+                .monitors
+                .iter()
+                .find(|monitor| monitor_under_pointer(monitor));
+            let Some(&monitor) = monitor.or(self.monitors.first()) else {
+                return Ok(());
+            };
+            let facts = self.facts();
+            let mut settings = Settings::open(
+                &self.gpu,
+                self.instance,
+                monitor,
+                self.config.clone(),
+                self.state.palette,
+                facts,
+            )?;
+            settings.draw(&self.gpu, &self.state.time)?;
+            self.gpu.present()?;
+            self.settings = Some(settings);
+        }
+        if let Some(settings) = &self.settings {
+            settings.focus();
+        }
+        Ok(())
+    }
+
+    fn facts(&mut self) -> Facts {
+        let mut samples = Vec::new();
+        for name in themes(&self.folder) {
+            // Uno con errores no se puede elegir.
+            let change = Change::own("", "theme", name.as_str());
+            let Ok(config) = Config::preview(&self.folder, &change) else {
+                continue;
+            };
+            samples.push(Sample {
+                label: capitalized(&name),
+                palette: self.theme.palette(&config.colors),
+                family: Family {
+                    name: config.style.display,
+                    weight: config.style.display_weight,
+                    italic: config.style.display_italic,
+                },
+                active: name == self.config.theme,
+                name,
+            });
+        }
+        let fonts = |known: &[&str], current: &str| {
+            let installed = known.iter().filter(|name| self.gpu.has_font(name));
+            let mut fonts: Vec<String> = installed.map(|name| (*name).to_owned()).collect();
+            if !fonts.iter().any(|name| name == current) {
+                fonts.insert(0, current.to_owned());
+            }
+            fonts
+        };
+        Facts {
+            themes: samples,
+            layouts: layouts(&self.folder)
+                .into_iter()
+                .map(|name| (shown(&name), name))
+                .collect(),
+            origin: theme_origin(&self.folder, &self.config.theme),
+            startup: startup::is_enabled(),
+            text_fonts: fonts(&TEXT_FONTS, &self.config.style.font),
+            display_fonts: fonts(&DISPLAY_FONTS, &self.config.style.display),
+        }
+    }
+
+    /// Los ajustes abiertos enseñan lo que hay guardado.
+    fn update_settings(&mut self) {
+        if self.settings.is_none() {
+            return;
+        }
+        let facts = self.facts();
+        if let Some(settings) = &mut self.settings {
+            settings.update(&self.config, self.state.palette, facts);
+            self.settings_changed = true;
+        }
+    }
+
+    fn close_settings(&mut self) {
+        self.settings = None;
+        // Una vista previa a medias no se queda en las barras.
+        self.gpu.set_fonts(&self.config.style);
+    }
+
+    fn finish_settings(&mut self, outcome: settings::Outcome) -> Result<()> {
+        self.settings_changed = true;
+        let act = match outcome {
+            settings::Outcome::Stay => return Ok(()),
+            settings::Outcome::Close => {
+                self.close_settings();
+                return Ok(());
+            }
+            settings::Outcome::Preview(change) => {
+                self.preview(&change);
+                return Ok(());
+            }
+            settings::Outcome::Run(act) => act,
+        };
+        match act {
+            // De estas se encarga la propia ventana.
+            Act::Page(_) | Act::Slot(_) => {}
+            Act::Set(set) => {
+                // El archivo tarda un momento en dar la vuelta: se enseña ya.
+                self.preview(&set);
+                self.save(&set);
+            }
+            Act::SaveAs(name) => match save_theme_as(&self.folder, &self.config.theme, &name) {
+                Ok(name) => {
+                    if self.save(&Change::own("", "theme", name)) {
+                        self.note("Guardado. Ahora usas este tema");
+                    }
+                }
+                Err(NameError::Invalid) => {
+                    self.note("El nombre solo puede llevar letras, números y espacios");
+                }
+                Err(NameError::Taken) => self.note("Ya hay un tema con ese nombre"),
+                Err(NameError::Failed) => self.note("No se pudo guardar el tema"),
+            },
+            Act::Restore => self.drop_theme("Perder mis cambios", None),
+            Act::Delete => {
+                let first = themes(&self.folder).into_iter().next();
+                self.drop_theme("Eliminar el tema", first);
+            }
+            Act::Import => self.pick_file(None),
+            Act::Export => self.pick_file(Some(self.config.theme.clone())),
+            Act::EditWidgets => {
+                if let Some(settings) = &self.settings {
+                    let (x, y) = window::cursor();
+                    let monitor = self
+                        .monitors
+                        .iter()
+                        .find(|monitor| monitor.rect.contains(x, y));
+                    let rect = window::area(settings.hwnd());
+                    if let Some(&monitor) = monitor.or(self.monitors.first()) {
+                        // Los ajustes taparían los widgets.
+                        self.close_settings();
+                        self.edit_widgets(beside(monitor, rect))?;
+                    }
+                }
+            }
+            Act::EditConfig => self.edit_config(),
+            Act::Startup(on) => {
+                if let Err(error) = startup::set(on) {
+                    log(&format!("no se pudo cambiar el inicio: {error}"));
+                }
+                self.update_settings();
+            }
+        }
+        Ok(())
+    }
+
+    /// Enseña un cambio en la ventana de ajustes, sin guardarlo.
+    fn preview(&mut self, change: &Change) {
+        let Ok(config) = Config::preview(&self.folder, change) else {
+            return;
+        };
+        self.gpu.set_fonts(&config.style);
+        let palette = self.theme.palette(&config.colors);
+        if let Some(settings) = &mut self.settings {
+            settings.show(config, palette);
+        }
+    }
+
+    /// Al guardarse el archivo, el vigilante aplica el cambio. Devuelve si se
+    /// ha guardado.
+    fn save(&mut self, set: &Change) -> bool {
+        if let Err(error) = change(&self.folder, &self.config.theme, set) {
+            log(&format!("no se pudo guardar {}: {error}", set.key));
+            self.note("No se pudo guardar el cambio");
+            self.update_settings();
+            return false;
+        }
+        // Lo que se toque a continuación ya es del tema nuevo, no del anterior.
+        if set.section.is_empty()
+            && set.key == "theme"
+            && let Err(error) = self.reload()
+        {
+            log(&format!("no se pudo aplicar el tema: {error}"));
+        }
+        true
+    }
+
+    fn note(&mut self, note: &'static str) {
+        if let Some(settings) = &mut self.settings {
+            settings.set_note(note);
+            self.settings_changed = true;
+        }
+    }
+
+    /// Borra el archivo del tema puesto, si se confirma, y pasa a `next`.
+    fn drop_theme(&mut self, question: &str, next: Option<String>) {
+        let Some(hwnd) = self.settings.as_ref().map(Settings::hwnd) else {
+            return;
+        };
+        let name = self.config.theme.clone();
+        let entries = vec![
+            Entry::Command(question.into(), true),
+            Entry::Command("Cancelar".into(), false),
+        ];
+        if menu::show(hwnd, entries) != Some(true) {
+            return;
+        }
+        // Sin cambiar antes a otro, la configuración pediría uno que no existe.
+        if let Some(next) = next
+            && !self.save(&Change::own("", "theme", next))
+        {
+            return;
+        }
+        if let Err(error) = remove_theme(&self.folder, &name) {
+            log(&format!("no se pudo borrar el tema {name}: {error}"));
+            self.note("No se pudo borrar");
+        }
+    }
+
+    /// Pregunta qué archivo importar, o dónde exportar el tema `export`.
+    fn pick_file(&self, export: Option<String>) {
+        let Some(hwnd) = self.settings.as_ref().map(Settings::hwnd) else {
+            return;
+        };
+        let (owner, sender) = (hwnd.0 as isize, self.picked.0.clone());
+        let signal = events::signal(Source::Files);
+        in_background(move || {
+            let owner = HWND(owner as _);
+            let filter = dialogs::Filter {
+                name: "Tema de Blazon",
+                extension: "toml",
+            };
+            let picked = match export {
+                None => dialogs::open(owner, &filter).map(Picked::Import),
+                Some(name) => {
+                    dialogs::save(owner, &filter, &name).map(|file| Picked::Export(name, file))
+                }
+            };
+            if let Some(picked) = picked
+                && sender.send(picked).is_ok()
+            {
+                signal.send();
+            }
+        });
+    }
+
+    fn receive_file(&mut self, file: Picked) {
+        match file {
+            Picked::Export(name, file) => match export_theme(&self.folder, &name, &file) {
+                Ok(()) => self.note("Exportado. Ya puedes compartir el archivo"),
+                Err(error) => {
+                    log(&format!("no se pudo exportar: {error}"));
+                    self.note("No se pudo escribir ahí");
+                }
+            },
+            Picked::Import(file) => match import_theme(&self.folder, &file) {
+                Ok(name) => {
+                    if self.save(&Change::own("", "theme", name)) {
+                        self.note("Importado. Ahora usas este tema");
+                    }
+                }
+                Err(ImportError::NotATheme) => self.note("Ese archivo no es un tema de Blazon"),
+                Err(ImportError::Failed) => self.note("No se pudo leer el archivo"),
+            },
+        }
+    }
+
     /// Lo que se puede elegir y lo que está puesto.
     fn looks(&self) -> Looks {
-        let options = |names: Vec<String>, current: &str| {
-            let option = |name: String| (shown(&name), name.clone(), name == current);
+        let options = |names: Vec<String>, current: &str, label: fn(&str) -> String| {
+            let option = |name: String| (label(&name), name.clone(), name == current);
             names.into_iter().map(option).collect()
         };
         let position = self.config.position;
@@ -524,11 +902,11 @@ impl Shell {
         vec![
             (
                 Setting::Theme,
-                options(themes(&self.folder), &self.config.theme),
+                options(themes(&self.folder), &self.config.theme, capitalized),
             ),
             (
                 Setting::Layout,
-                options(layouts(&self.folder), &self.config.layout),
+                options(layouts(&self.folder), &self.config.layout, shown),
             ),
             (
                 Setting::Position,
@@ -620,7 +998,6 @@ impl Shell {
                 keys::notifications();
             }
             panel::Command::Done => self.close_panel()?,
-            panel::Command::Choose(setting, value) => self.choose(setting, &value),
             panel::Command::AddWidget(kind) => self.add_widget(kind)?,
             other => {
                 if let Some(panel) = &mut self.panel {
@@ -771,7 +1148,7 @@ impl Shell {
         }
     }
 
-    fn finish(&mut self, outcome: Outcome) {
+    fn finish(&mut self, outcome: Outcome) -> Result<()> {
         self.launcher_changed = true;
         match outcome {
             Outcome::Stay => {}
@@ -785,12 +1162,13 @@ impl Shell {
                 }
                 self.close_launcher();
                 self.catalog.used(&found);
-                self.run(found, admin);
+                return self.run(found, admin);
             }
         }
+        Ok(())
     }
 
-    fn run(&self, found: Found, admin: bool) {
+    fn run(&mut self, found: Found, admin: bool) -> Result<()> {
         match found.choice {
             Choice::App(app) if admin => in_background(move || apps::open_as_admin(&app)),
             Choice::App(app) => launch(app),
@@ -808,10 +1186,12 @@ impl Shell {
                 }
             }
             Choice::StartMenu => keys::start_menu(),
+            Choice::Settings => self.open_settings()?,
             Choice::EditConfig => self.edit_config(),
             // SAFETY: Termina el bucle de este hilo.
             Choice::Quit => unsafe { PostQuitMessage(0) },
         }
+        Ok(())
     }
 
     fn update_hotkeys(&mut self) {
@@ -895,6 +1275,11 @@ impl Shell {
             return Ok(());
         }
         let step = self.config.volume.step;
+        if let Some(settings) = self.settings_at(hwnd) {
+            settings.wheel(notches);
+            self.settings_changed = true;
+            return Ok(());
+        }
         if let Some(panel) = self.panel_at(hwnd) {
             let outcome = panel.wheel(notches, step);
             return self.finish_panel(outcome);
@@ -984,22 +1369,15 @@ impl Shell {
 
     fn bar_menu(&mut self, bar: HWND) -> Result<()> {
         enum Choice {
-            Looks,
+            Settings,
             Widgets,
             Edit,
-            Startup,
             TaskManager,
             Quit,
         }
         let mut entries = vec![
-            Entry::Command("Tema y distribución".into(), Choice::Looks),
+            Entry::Command("Ajustes".into(), Choice::Settings),
             Entry::Command("Widgets del escritorio".into(), Choice::Widgets),
-            Entry::Command("Editar configuración".into(), Choice::Edit),
-            if startup::is_enabled() {
-                Entry::Checked("Abrir con Windows".into(), Choice::Startup)
-            } else {
-                Entry::Command("Abrir con Windows".into(), Choice::Startup)
-            },
             Entry::Command("Administrador de tareas".into(), Choice::TaskManager),
             Entry::Separator,
             Entry::Command("Salir de Blazon".into(), Choice::Quit),
@@ -1009,12 +1387,7 @@ impl Shell {
             entries.insert(0, Entry::Command(shorten(warning), Choice::Edit));
         }
         match menu::show(bar, entries) {
-            Some(Choice::Looks) => {
-                let bar = self.bars.iter().find(|open| open.hwnd() == bar);
-                if let Some(anchor) = bar.map(Bar::anchor_at_pointer) {
-                    self.show_panel(Kind::Looks, anchor)?;
-                }
-            }
+            Some(Choice::Settings) => self.open_settings()?,
             Some(Choice::Widgets) => {
                 let bar = self.bars.iter().find(|open| open.hwnd() == bar);
                 if let Some(anchor) = bar.map(Bar::anchor_at_pointer) {
@@ -1022,11 +1395,6 @@ impl Shell {
                 }
             }
             Some(Choice::Edit) => self.edit_config(),
-            Some(Choice::Startup) => {
-                if let Err(error) = startup::set(!startup::is_enabled()) {
-                    log(&format!("no se pudo cambiar el inicio: {error}"));
-                }
-            }
             Some(Choice::TaskManager) => launch("taskmgr.exe".into()),
             // SAFETY: Termina el bucle de este hilo.
             Some(Choice::Quit) => unsafe { PostQuitMessage(0) },
@@ -1126,30 +1494,12 @@ impl Shell {
         match Config::load(&self.folder) {
             Ok(config) => {
                 self.state.config_error = None;
+                // También tras una vista previa que no se ha guardado.
+                self.gpu.set_fonts(&config.style);
                 if config != self.config {
-                    self.close_launcher();
-                    // Al elegir un tema se suele mirar otro: sigue abierto.
-                    let choosing = self
-                        .panel
-                        .as_ref()
-                        .filter(|panel| panel.kind() == Kind::Looks)
-                        .map(Panel::anchor);
-                    self.close_panel()?;
-                    self.config = config;
-                    self.update_hotkeys();
-                    self.gpu.set_fonts(&self.config.style);
-                    self.state.style = self.config.style.clone();
-                    self.update_clock();
-                    self.update_palette()?;
-                    self.dress();
-                    self.apply_config()?;
-                    if self.tray.is_some() != self.replaces_taskbar() {
-                        self.take_tray();
-                    }
-                    if let Some(anchor) = choosing {
-                        self.show_panel(Kind::Looks, anchor)?;
-                    }
+                    self.use_config(config)?;
                 }
+                self.update_settings();
             }
             Err(error) => {
                 let error = format!("{CONFIG_FILE}: {error}");
@@ -1158,6 +1508,55 @@ impl Shell {
             }
         }
         Ok(true)
+    }
+
+    fn use_config(&mut self, config: Config) -> Result<()> {
+        self.close_launcher();
+        self.close_panel()?;
+        let old = std::mem::replace(&mut self.config, config);
+        let new = &self.config;
+        // Si las barras siguen siendo las mismas, basta con repintar. El
+        // desenfoque, en cambio, se decide al crear cada ventana.
+        let same_windows = self.blur.is_none()
+            && (
+                &old.bars,
+                old.position,
+                old.corners,
+                old.hide_windows_taskbar,
+            ) == (
+                &new.bars,
+                new.position,
+                new.corners,
+                new.hide_windows_taskbar,
+            );
+        let same_keys = (
+            &old.launcher.shortcut,
+            old.launcher.windows_key,
+            old.volume.keys,
+        ) == (
+            &new.launcher.shortcut,
+            new.launcher.windows_key,
+            new.volume.keys,
+        );
+        let restyled = old.style != new.style || old.widgets != new.widgets;
+        if !same_keys {
+            self.update_hotkeys();
+        }
+        self.state.style = self.config.style.clone();
+        self.update_clock();
+        self.update_palette()?;
+        self.dress();
+        if !same_windows {
+            self.apply_config()?;
+        } else if restyled {
+            self.corners.clear();
+            self.create_corners()?;
+            self.widgets.restyle(&self.config.widgets);
+        }
+        if self.tray.is_some() != self.replaces_taskbar() {
+            self.take_tray();
+        }
+        Ok(())
     }
 
     fn apply_config(&mut self) -> Result<()> {
@@ -1284,6 +1683,7 @@ impl Shell {
     /// Tras un fallo de dibujo (controlador actualizado, GPU reiniciada) hay
     /// que crear de nuevo el dispositivo y todo lo que depende de él.
     pub fn recover(&mut self) -> Result<()> {
+        self.settings = None;
         self.launcher = None;
         self.panel = None;
         self.indicator = None;
@@ -1297,6 +1697,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        self.settings = None;
         self.launcher = None;
         self.panel = None;
         self.indicator = None;
@@ -1320,8 +1721,7 @@ const fn panel_of(action: &Action) -> Option<Kind> {
     }
 }
 
-/// Nombre de un tema o una distribución. Los del usuario se llaman como su
-/// archivo.
+/// Nombre de una distribución. Las del usuario se llaman como su archivo.
 fn shown(name: &str) -> String {
     let known = match name {
         "floating" => "Flotante",
@@ -1334,6 +1734,10 @@ fn shown(name: &str) -> String {
     if !known.is_empty() {
         return known.into();
     }
+    capitalized(name)
+}
+
+fn capitalized(name: &str) -> String {
     let mut letters = name.chars();
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()

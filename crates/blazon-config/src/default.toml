@@ -30,7 +30,7 @@ theme = "blazzito"
 # "auto" sigue a Windows; "dark" y "light" lo fijan.
 # mode = "auto"
 # tint = 0.7              # cuánto se tiñe el fondo: de 0.0 (gris) a 1.0
-# variety = 1.0           # cuánto cambia el tono de unas secciones a otras
+# variety = 0.0           # cuánto cambia el tono de unas secciones a otras
 # Para fijar colores sueltos:
 # background = "#101018"
 # text = "#f0f0f5"

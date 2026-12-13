@@ -88,6 +88,36 @@ impl Rgb {
         )
     }
 
+    /// Tono, intensidad y brillo, de 0 a 1.
+    pub fn hsv(self) -> (f32, f32, f32) {
+        let (r, g, b) = (self.r, self.g, self.b);
+        let high = r.max(g).max(b);
+        let range = high - r.min(g).min(b);
+        if range < 0.001 {
+            return (0.0, 0.0, high);
+        }
+        let turn = if high == r {
+            (g - b) / range
+        } else if high == g {
+            (b - r) / range + 2.0
+        } else {
+            (r - g) / range + 4.0
+        };
+        ((turn / 6.0).rem_euclid(1.0), range / high, high)
+    }
+
+    pub fn from_hsv((h, s, v): (f32, f32, f32)) -> Self {
+        let channel = |offset: f32| {
+            let at = (h * 6.0 + offset).rem_euclid(6.0);
+            v - v * s * at.min(4.0 - at).clamp(0.0, 1.0)
+        };
+        Self {
+            r: channel(5.0),
+            g: channel(3.0),
+            b: channel(1.0),
+        }
+    }
+
     /// `amount` es la parte de `other`, de 0 a 1.
     pub fn mix(self, other: Self, amount: f32) -> Self {
         let blend = |a: f32, b: f32| a + (b - a) * amount;
@@ -314,5 +344,15 @@ mod tests {
         assert!(hue_distance(dominant(image).unwrap(), teal) < 0.05);
         assert_eq!(dominant(std::iter::repeat_n(gray, 100)), None);
         assert_eq!(dominant([]), None);
+    }
+
+    #[test]
+    fn picked_colors_survive_a_round_trip() {
+        for hex in [
+            "#ff5fa8", "#3fe0ff", "#0e0d0b", "#ffffff", "#808080", "#00ff10",
+        ] {
+            let color = Rgb::from_hex(hex).unwrap();
+            assert_eq!(Rgb::from_hsv(color.hsv()).to_hex(), hex);
+        }
     }
 }

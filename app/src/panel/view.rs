@@ -1,7 +1,7 @@
 //! Medidas y dibujo de las tarjetas de un panel.
 
 use anyhow::Result;
-use blazon_config::Style;
+use blazon_config::{Change, Style};
 use blazon_core::{Rect, color::Rgb, scale};
 use blazon_win::{
     media::{Media, MediaCommand},
@@ -9,12 +9,13 @@ use blazon_win::{
 };
 
 use super::{
-    content::{Card, Command, Kind, Month, Picture, Row, Target},
-    designs,
+    content::{Card, Command, Field, Kind, Month, Picture, Row, Target},
+    controls, designs,
 };
 use crate::{
     render::{Font, Gpu, Painter},
-    state::State,
+    settings::Act,
+    surface::Skin,
 };
 
 // Medidas en píxeles lógicos.
@@ -89,6 +90,8 @@ pub enum HitAction {
     Tray(TrayIcon),
     /// Texto de una nota.
     Write,
+    /// Un campo de los ajustes.
+    Edit(Field),
 }
 
 pub const fn width(kind: Kind) -> i32 {
@@ -96,7 +99,7 @@ pub const fn width(kind: Kind) -> i32 {
         Kind::Sound | Kind::Connections => 360,
         Kind::Calendar => 312,
         Kind::Tray => TRAY_CELL * TRAY_COLUMNS + (10 + CARD_PADDING) * 2,
-        Kind::Widgets | Kind::Looks => 280,
+        Kind::Widgets => 280,
     }
 }
 
@@ -223,6 +226,44 @@ impl Layout {
                 area,
                 action: HitAction::Write,
             }),
+            Row::Chips {
+                name,
+                chips,
+                columns,
+            } => {
+                for (index, chip) in chips.iter().enumerate() {
+                    let cell = self.chip(name, area, index, *columns);
+                    self.act(cell, &chip.act);
+                }
+            }
+            Row::Switch { act, .. } => self.act(area, act),
+            Row::Swatches(swatches) => {
+                for (index, swatch) in swatches.iter().enumerate() {
+                    self.act(self.swatch(area, index), &swatch.act);
+                }
+            }
+            Row::Gallery(samples) => {
+                for (index, sample) in samples.iter().enumerate() {
+                    let change = Change::own("", "theme", sample.name.as_str());
+                    self.act(self.tile(area, index), &Act::Set(change));
+                }
+            }
+            Row::Knob(dial) => self.hits.push(Hit {
+                // Toda la fila: el recorrido es fino.
+                area: Rect {
+                    top: area.top + self.px(20),
+                    ..area
+                },
+                action: HitAction::Slide {
+                    target: Target::Knob(dial.knob),
+                    rail: self.groove(area),
+                    percent: (dial.part * 100.0).round() as u32,
+                },
+            }),
+            Row::Field(entry) => self.hits.push(Hit {
+                area: self.entry(area),
+                action: HitAction::Edit(entry.field),
+            }),
             Row::Choice { command: None, .. }
             | Row::Meter { .. }
             | Row::Note(_)
@@ -236,12 +277,19 @@ impl Layout {
         }
     }
 
+    fn act(&mut self, area: Rect, act: &Act) {
+        self.hits.push(Hit {
+            area,
+            action: HitAction::Run(Command::Act(act.clone())),
+        });
+    }
+
     /// `hover` es una posición de `hits`.
     pub fn draw(
         &self,
         gpu: &Gpu,
         painter: &Painter,
-        state: &State,
+        Skin { palette, style }: Skin,
         scroll: i32,
         hover: Option<usize>,
     ) -> Result<()> {
@@ -251,14 +299,11 @@ impl Layout {
                 layout: self,
                 gpu,
                 painter,
-                style: &state.style,
-                text: state.palette.text,
-                back: state.palette.background,
-                tone: state.palette.tone(card.turn),
-                end: state
-                    .palette
-                    .second
-                    .unwrap_or_else(|| state.palette.tone(card.turn)),
+                style,
+                text: palette.text,
+                back: palette.background,
+                tone: palette.tone(card.turn),
+                end: palette.second.unwrap_or_else(|| palette.tone(card.turn)),
                 hover: hover.map(|hit| hit.area),
                 scroll,
             };
@@ -364,6 +409,16 @@ fn height(row: &Row) -> i32 {
         Row::Rings(_) => designs::RINGS,
         Row::Cover(_) => designs::COVER_ROW,
         Row::Memo { height, .. } => *height,
+        Row::Chips {
+            name,
+            chips,
+            columns,
+        } => controls::chips_height(name, chips.len(), *columns),
+        Row::Switch { .. } => controls::SWITCH_ROW,
+        Row::Swatches(_) => controls::SWATCH,
+        Row::Gallery(samples) => controls::gallery_height(samples.len()),
+        Row::Knob(_) => controls::KNOB,
+        Row::Field(_) => controls::FIELD,
     }
 }
 
@@ -379,7 +434,7 @@ pub struct Look<'a> {
     pub tone: Rgb,
     /// Donde acaban los degradados que empiezan en `tone`.
     pub end: Rgb,
-    hover: Option<Rect>,
+    pub hover: Option<Rect>,
     scroll: i32,
 }
 
@@ -461,7 +516,11 @@ impl Look<'_> {
 
     fn switch(&self, on: bool, area: Rect) -> Result<()> {
         let hover = if self.hovers(area) { 0.12 } else { 0.0 };
-        let area = self.at(area);
+        self.switch_at(on, self.at(area), hover)
+    }
+
+    /// `hover` es lo que se aclara.
+    pub fn switch_at(&self, on: bool, area: Rect, hover: f32) -> Result<()> {
         let radius = area.height() as f32 / 2.0;
         let (color, opacity) = if on {
             (self.tone, 0.85 + hover)
@@ -533,6 +592,16 @@ impl Look<'_> {
                 selected,
                 ..
             } => self.memo(text, *caret, *selected, area),
+            Row::Chips {
+                name,
+                chips,
+                columns,
+            } => self.chips(name, chips, *columns, area),
+            Row::Switch { name, on, .. } => self.toggle(name, *on, area),
+            Row::Swatches(swatches) => self.swatches(swatches, area),
+            Row::Gallery(samples) => self.gallery(samples, area),
+            Row::Knob(dial) => self.knob(dial, area),
+            Row::Field(entry) => self.field(entry, area),
             Row::Note(text) => self
                 .painter
                 .label(text, Font::Hint, self.at(area), self.text, 0.65),
@@ -589,6 +658,7 @@ impl Look<'_> {
                 self.painter.glyph('\u{E8D6}', cover, self.tone)?;
             }
         }
+        self.places(media, cover)?;
         let buttons = self.layout.row_buttons(area);
         let middle = visible.top + side / 2;
         let text = Rect {
