@@ -6,6 +6,7 @@ pub mod color;
 pub mod input;
 pub mod layout;
 pub mod search;
+pub mod tilt;
 
 /// Rectángulo en píxeles físicos, con origen en el monitor principal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

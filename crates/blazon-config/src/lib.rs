@@ -15,28 +15,59 @@ use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 pub use shortcut::Shortcut;
-pub use widgets::{Widget, WidgetKind, clamp_zoom, load_widgets, save_widgets};
+pub use widgets::{
+    ClockDesign, Design, MediaDesign, SystemDesign, Widget, WidgetKind, clamp_zoom, load_widgets,
+    save_widgets,
+};
 
 pub const CONFIG_FILE: &str = "config.toml";
 const PINS_FILE: &str = "pins.toml";
 /// Lo que se escribe la primera vez, con comentarios para el usuario.
 const DEFAULT: &str = include_str!("default.toml");
-const THEMES_FOLDER: &str = "themes";
-const DEFAULT_THEME: &str = "floating";
+/// Archivos que completan la configuración: uno incluido o del usuario.
+struct Library {
+    folder: &'static str,
+    /// Para los mensajes.
+    what: &'static str,
+    included: &'static [(&'static str, &'static str)],
+}
 
-/// Temas incluidos. Cada uno es una configuración parcial.
-const THEMES: [(&str, &str); 6] = [
-    (DEFAULT_THEME, include_str!("../../../themes/floating.toml")),
-    ("island", include_str!("../../../themes/island.toml")),
-    ("dock", include_str!("../../../themes/dock.toml")),
-    ("frame", include_str!("../../../themes/frame.toml")),
-    ("minimal", include_str!("../../../themes/minimal.toml")),
-    ("classic", include_str!("../../../themes/classic.toml")),
-];
+/// Dónde está cada barra y qué lleva.
+const LAYOUTS: Library = Library {
+    folder: "layouts",
+    what: "la distribución",
+    included: &[
+        (
+            DEFAULT_LAYOUT,
+            include_str!("../../../layouts/floating.toml"),
+        ),
+        ("island", include_str!("../../../layouts/island.toml")),
+        ("dock", include_str!("../../../layouts/dock.toml")),
+        ("frame", include_str!("../../../layouts/frame.toml")),
+        ("minimal", include_str!("../../../layouts/minimal.toml")),
+        ("classic", include_str!("../../../layouts/classic.toml")),
+    ],
+};
+
+/// Cómo se ve todo. Se aplica sobre la distribución.
+const THEMES: Library = Library {
+    folder: "themes",
+    what: "el tema",
+    included: &[
+        (DEFAULT_THEME, include_str!("../../../themes/blazzito.toml")),
+        ("holograma", include_str!("../../../themes/holograma.toml")),
+    ],
+};
+
+const DEFAULT_LAYOUT: &str = "floating";
+const DEFAULT_THEME: &str = "blazzito";
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Dónde está todo.
+    pub layout: String,
+    /// Cómo se ve.
     pub theme: String,
     pub hide_windows_taskbar: bool,
     /// Lado de la barra principal, si no es el que dice el tema.
@@ -59,6 +90,8 @@ pub struct Colors {
     pub source: ColorSource,
     pub mode: ColorMode,
     pub tint: f32,
+    /// Cuánto cambian de tono unas secciones y otras: de 0 (un solo color) a 1.
+    pub variety: f32,
     pub background: Option<Hex>,
     pub text: Option<Hex>,
     pub accent: Option<Hex>,
@@ -90,6 +123,25 @@ pub struct Hex(pub Rgb);
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
     pub font: String,
+    /// Letra de los números grandes, y su grosor de 100 a 900.
+    pub display: String,
+    pub display_weight: i32,
+    /// Opacidad de las barras que no tengan la suya.
+    pub bar_opacity: f32,
+    /// Línea del color de acento alrededor de barras y paneles.
+    pub border: f32,
+    /// Luz alrededor de lo que se dibuja en los widgets sin caja.
+    pub glow: f32,
+    /// Sombra detrás, para leerse sobre cualquier fondo.
+    pub shadow: f32,
+    /// Líneas horizontales, como las de una pantalla antigua.
+    pub scanlines: f32,
+    /// Esquinas marcadas en lugar de un borde continuo.
+    pub brackets: bool,
+    /// Los indicadores se dividen en tramos.
+    pub segments: bool,
+    /// Iconos y carátulas del color del tema.
+    pub tinted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -130,9 +182,25 @@ pub struct Volume {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetStyle {
+    pub frame: WidgetFrame,
+    /// Solo con `frame = "card"`.
     pub radius: i32,
     pub opacity: f32,
     pub blur: bool,
+    /// Perspectiva, como si rodearan a quien mira: de 0 a 1.
+    pub tilt: f32,
+    pub clock: ClockDesign,
+    pub media: MediaDesign,
+    pub system: SystemDesign,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetFrame {
+    Card,
+    None,
+    /// Luz que sale de una base.
+    Projection,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -145,7 +213,8 @@ pub struct Bar {
     pub size: i32,
     pub margin: i32,
     pub radius: i32,
-    pub opacity: f32,
+    /// Si falta, la del tema.
+    pub opacity: Option<f32>,
     pub blur: bool,
     pub tasks: Tasks,
     pub start: Vec<Module>,
@@ -244,6 +313,7 @@ pub enum Module {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            layout: DEFAULT_LAYOUT.into(),
             theme: DEFAULT_THEME.into(),
             hide_windows_taskbar: true,
             position: Position::Auto,
@@ -265,6 +335,7 @@ impl Default for Colors {
             source: ColorSource::Wallpaper,
             mode: ColorMode::Auto,
             tint: 0.7,
+            variety: 1.0,
             background: None,
             text: None,
             accent: None,
@@ -296,6 +367,16 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             font: "Segoe UI Variable Text".into(),
+            display: "Segoe UI Variable Display".into(),
+            display_weight: 400,
+            bar_opacity: 0.8,
+            border: 0.0,
+            glow: 0.0,
+            shadow: 0.0,
+            scanlines: 0.0,
+            brackets: false,
+            segments: false,
+            tinted: false,
         }
     }
 }
@@ -343,9 +424,14 @@ impl Default for Volume {
 impl Default for WidgetStyle {
     fn default() -> Self {
         Self {
+            frame: WidgetFrame::Card,
             radius: 14,
             opacity: 0.6,
             blur: true,
+            tilt: 0.0,
+            clock: ClockDesign::Digits,
+            media: MediaDesign::Row,
+            system: SystemDesign::Bars,
         }
     }
 }
@@ -374,7 +460,7 @@ impl Default for Bar {
             size: 48,
             margin: 8,
             radius: 14,
-            opacity: 0.8,
+            opacity: None,
             blur: true,
             tasks: Tasks::Main,
             start: vec![Module::Launcher, Module::Workspaces],
@@ -450,14 +536,15 @@ impl Config {
         moved.collect()
     }
 
-    /// Une el archivo del usuario con el tema que elige. Si el archivo no
-    /// existe, lo crea con los valores iniciales.
+    /// Une la distribución, el tema y, por encima, el archivo del usuario. Si
+    /// el archivo no existe, lo crea con los valores iniciales.
     pub fn load(folder: &Path) -> Result<Self, String> {
         let file = folder.join(CONFIG_FILE);
         let text = match fs::read_to_string(&file) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(folder.join(THEMES_FOLDER))
+                fs::create_dir_all(folder.join(THEMES.folder))
+                    .and_then(|()| fs::create_dir_all(folder.join(LAYOUTS.folder)))
                     .and_then(|()| fs::write(&file, DEFAULT))
                     .map_err(|error| format!("no se pudo crear: {error}"))?;
                 DEFAULT.to_owned()
@@ -466,17 +553,44 @@ impl Config {
         };
         // Cada archivo se comprueba por separado para poder decir la línea.
         let (own, own_table) = parse(&text)?;
-        let name = &own.theme;
-        let theme =
-            theme_text(folder, name).ok_or_else(|| format!("no existe el tema {name:?}"))?;
-        let (_, mut table) = parse(&theme).map_err(|error| format!("tema {name:?}, {error}"))?;
+        let mut table = LAYOUTS.table(folder, &own.layout)?;
+        merge(&mut table, THEMES.table(folder, &own.theme)?);
         merge(&mut table, own_table);
         Self::deserialize(Value::Table(table)).map_err(|error| error.message().to_owned())
+    }
+
+    /// Lo que se usa si el archivo del usuario tiene un error.
+    pub fn included() -> Self {
+        let mut table = Table::new();
+        for (library, name) in [(LAYOUTS, DEFAULT_LAYOUT), (THEMES, DEFAULT_THEME)] {
+            if let Some(Ok((_, part))) = library.included_text(name).map(parse) {
+                merge(&mut table, part);
+            }
+        }
+        Self::deserialize(Value::Table(table)).unwrap_or_default()
     }
 
     fn check(&self) -> Result<(), String> {
         if !(0.0..=1.0).contains(&self.colors.tint) {
             return Err("tint debe estar entre 0.0 y 1.0".into());
+        }
+        if !(0.0..=1.0).contains(&self.colors.variety) {
+            return Err("variety debe estar entre 0.0 y 1.0".into());
+        }
+        let style = &self.style;
+        for (name, value) in [
+            ("bar_opacity", style.bar_opacity),
+            ("border", style.border),
+            ("glow", style.glow),
+            ("shadow", style.shadow),
+            ("scanlines", style.scanlines),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!("style: {name} debe estar entre 0.0 y 1.0"));
+            }
+        }
+        if !(100..=900).contains(&style.display_weight) {
+            return Err("style: display_weight debe estar entre 100 y 900".into());
         }
         if !(0..=80).contains(&self.corners) {
             return Err("corners debe estar entre 0 y 80".into());
@@ -514,6 +628,9 @@ impl Config {
         if !(0.0..=1.0).contains(&widgets.opacity) {
             return Err("widgets: opacity debe estar entre 0.0 y 1.0".into());
         }
+        if !(0.0..=1.0).contains(&widgets.tilt) {
+            return Err("widgets: tilt debe estar entre 0.0 y 1.0".into());
+        }
         for (index, bar) in self.bars.iter().enumerate() {
             let check = |name: &str, valid: bool, range: &str| {
                 if valid {
@@ -531,7 +648,8 @@ impl Config {
             check("radius", (0..=80).contains(&bar.radius), "entre 0 y 80")?;
             check(
                 "opacity",
-                (0.0..=1.0).contains(&bar.opacity),
+                bar.opacity
+                    .is_none_or(|opacity| (0.0..=1.0).contains(&opacity)),
                 "entre 0.0 y 1.0",
             )?;
             check(
@@ -571,51 +689,79 @@ fn merge(base: &mut Table, over: Table) {
     }
 }
 
-/// Un archivo del usuario manda sobre el tema incluido del mismo nombre.
-fn theme_text(folder: &Path, name: &str) -> Option<String> {
-    // El nombre no puede salir de la carpeta de temas.
-    let plain = !name.is_empty() && !name.contains(['/', '\\', ':', '.']);
-    let own = plain
-        .then(|| folder.join(THEMES_FOLDER).join(format!("{name}.toml")))
-        .and_then(|file| fs::read_to_string(file).ok());
-    own.or_else(|| {
-        THEMES
-            .iter()
+impl Library {
+    fn table(&self, folder: &Path, name: &str) -> Result<Table, String> {
+        let text = self
+            .text(folder, name)
+            .ok_or_else(|| format!("no existe {} {name:?}", self.what))?;
+        let (_, table) =
+            parse(&text).map_err(|error| format!("{} {name:?}, {error}", self.what))?;
+        Ok(table)
+    }
+
+    /// Un archivo del usuario manda sobre el incluido del mismo nombre.
+    fn text(&self, folder: &Path, name: &str) -> Option<String> {
+        // El nombre no puede salir de su carpeta.
+        let plain = !name.is_empty() && !name.contains(['/', '\\', ':', '.']);
+        let own = plain
+            .then(|| folder.join(self.folder).join(format!("{name}.toml")))
+            .and_then(|file| fs::read_to_string(file).ok());
+        own.or_else(|| self.included_text(name).map(str::to_owned))
+    }
+
+    fn included_text(&self, name: &str) -> Option<&'static str> {
+        let mut included = self.included.iter();
+        included
             .find(|(known, _)| *known == name)
-            .map(|(_, text)| (*text).to_owned())
-    })
+            .map(|(_, text)| *text)
+    }
+
+    /// Nombres de los incluidos y, después, los del usuario.
+    fn names(&self, folder: &Path) -> Vec<String> {
+        let mut own: Vec<String> = fs::read_dir(folder.join(self.folder))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "toml")
+            })
+            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+            .filter(|name| self.included_text(name).is_none())
+            .collect();
+        own.sort();
+        let included = self.included.iter().map(|(name, _)| (*name).to_owned());
+        included.chain(own).collect()
+    }
 }
 
-/// Nombres de los temas incluidos y, después, los del usuario.
 pub fn themes(folder: &Path) -> Vec<String> {
-    let mut own: Vec<String> = fs::read_dir(folder.join(THEMES_FOLDER))
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "toml")
-        })
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
-        .filter(|name| THEMES.iter().all(|(known, _)| known != name))
-        .collect();
-    own.sort();
-    let included = THEMES.iter().map(|(name, _)| (*name).to_owned());
-    included.chain(own).collect()
+    THEMES.names(folder)
 }
 
-/// Cambia el tema en `config.toml` sin tocar el resto del archivo.
-pub fn choose_theme(folder: &Path, name: &str) -> io::Result<()> {
-    let file = folder.join(CONFIG_FILE);
-    let text = fs::read_to_string(&file)?;
-    write_whole(&file, &with_value(&text, "theme", name))
+pub fn layouts(folder: &Path) -> Vec<String> {
+    LAYOUTS.names(folder)
 }
 
-/// Mueve la barra principal: `name` es un lado o "auto".
-pub fn choose_position(folder: &Path, name: &str) -> io::Result<()> {
+/// Lo que se elige desde la propia aplicación.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Theme,
+    Layout,
+    /// Lado de la barra principal, o "auto".
+    Position,
+}
+
+/// Cambia un ajuste en `config.toml` sin tocar el resto del archivo.
+pub fn choose(folder: &Path, setting: Setting, value: &str) -> io::Result<()> {
     let file = folder.join(CONFIG_FILE);
     let text = fs::read_to_string(&file)?;
-    write_whole(&file, &with_value(&text, "position", name))
+    let name = match setting {
+        Setting::Theme => "theme",
+        Setting::Layout => "layout",
+        Setting::Position => "position",
+    };
+    write_whole(&file, &with_value(&text, name, value))
 }
 
 /// Cambia una clave de las que van antes de las secciones.
@@ -682,7 +828,8 @@ mod tests {
         fn new(name: &str, config: &str) -> Self {
             let folder = format!("blazon-test-{}-{name}", std::process::id());
             let folder = std::env::temp_dir().join(folder);
-            fs::create_dir_all(folder.join(THEMES_FOLDER)).unwrap();
+            fs::create_dir_all(folder.join(THEMES.folder)).unwrap();
+            fs::create_dir_all(folder.join(LAYOUTS.folder)).unwrap();
             fs::write(folder.join(CONFIG_FILE), config).unwrap();
             Self(folder)
         }
@@ -700,16 +847,27 @@ mod tests {
 
     #[test]
     fn shipped_file_matches_the_defaults() {
-        assert_eq!(load("defaults", DEFAULT), Ok(Config::default()));
+        assert_eq!(parse(DEFAULT).unwrap().0, Config::default());
+        assert_eq!(load("defaults", DEFAULT), Ok(Config::included()));
     }
 
     #[test]
-    fn shipped_themes_are_valid_and_different() {
-        let mut seen: Vec<Vec<Bar>> = Vec::new();
-        for (name, _) in THEMES {
-            let config = load(name, &format!("theme = \"{name}\"")).expect(name);
-            assert!(!seen.contains(&config.bars), "{name}");
-            seen.push(config.bars);
+    fn shipped_files_are_valid_and_different() {
+        let mut bars: Vec<Vec<Bar>> = Vec::new();
+        for (name, _) in LAYOUTS.included {
+            let config = load(name, &format!("layout = \"{name}\"")).expect(name);
+            assert!(!bars.contains(&config.bars), "{name}");
+            bars.push(config.bars);
+        }
+        let mut looks: Vec<(Style, WidgetStyle)> = Vec::new();
+        for (name, _) in THEMES.included {
+            let text = format!("layout = \"dock\"\ntheme = \"{name}\"");
+            let config = load(name, &text).expect(name);
+            let look = (config.style, config.widgets);
+            // Un tema no decide dónde van las barras.
+            assert_eq!(config.bars.len(), 2, "{name}");
+            assert!(!looks.contains(&look), "{name}");
+            looks.push(look);
         }
     }
 
@@ -717,7 +875,7 @@ mod tests {
     fn own_settings_win_over_the_theme() {
         let config = load(
             "over",
-            "theme = \"minimal\"\n[clock]\ntime = \"HH:mm\"\n[colors]\naccent = \"#ff0000\"",
+            "layout = \"minimal\"\n[clock]\ntime = \"HH:mm\"\n[colors]\naccent = \"#ff0000\"",
         )
         .unwrap();
         assert_eq!(config.bars[0].size, 28);
@@ -727,7 +885,7 @@ mod tests {
             ("HH:mm", "")
         );
         assert!(config.colors.accent.is_some());
-        let bars = load("bars", "theme = \"dock\"\n[[bar]]\nedge = \"left\"")
+        let bars = load("bars", "layout = \"dock\"\n[[bar]]\nedge = \"left\"")
             .unwrap()
             .bars;
         assert_eq!((bars.len(), bars[0].edge), (1, EdgeName::Left));
@@ -754,7 +912,7 @@ mod tests {
         let changed = with_value(DEFAULT, "theme", "dock");
         assert_eq!(
             changed,
-            DEFAULT.replace("theme = \"floating\"", "theme = \"dock\"")
+            DEFAULT.replace("theme = \"blazzito\"", "theme = \"dock\"")
         );
         assert_eq!(
             with_value("[clock]\n", "theme", "dock"),
@@ -802,7 +960,7 @@ mod tests {
         let edges = |position: &str| {
             let folder = Folder::new(
                 &format!("position-{position}"),
-                &format!("theme = \"frame\"\nposition = \"{position}\""),
+                &format!("layout = \"frame\"\nposition = \"{position}\""),
             );
             let config = Config::load(&folder.0).unwrap();
             config.edges(Edge::Left, |_| true)

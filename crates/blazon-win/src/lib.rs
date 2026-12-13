@@ -21,6 +21,7 @@ pub mod system;
 pub mod taskbar;
 pub mod tasks;
 pub mod tray;
+pub mod usage;
 pub mod volume;
 pub mod wireless;
 

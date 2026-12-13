@@ -6,7 +6,6 @@ date = ""
 edge = "top"
 mode = "docked"
 size = 28
-opacity = 0.5
 start = ["workspaces"]
 center = ["clock"]
 end = ["tray", "network", "volume"]

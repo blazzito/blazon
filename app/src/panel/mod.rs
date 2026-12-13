@@ -2,6 +2,7 @@
 //! bandeja. Como el launcher, solo existen mientras están abiertos.
 
 pub mod content;
+mod designs;
 pub mod view;
 
 use anyhow::Result;
@@ -29,7 +30,7 @@ use windows::{
     },
 };
 
-pub use content::{Command, Kind, Target};
+pub use content::{Command, Kind, Looks, Target};
 use content::{Data, cards};
 use view::{Frame, HitAction, Layout};
 
@@ -39,6 +40,7 @@ use crate::{
     events::{self, Key, Source},
     render::{Canvas, Gpu},
     state::State,
+    surface,
     window::Window,
     worker::{Reply, Request, Worker},
 };
@@ -139,7 +141,7 @@ impl Panel {
         panel.draw(gpu, state)?;
         gpu.present()?;
         panel.window.focus();
-        if !matches!(kind, Kind::Tray | Kind::Widgets) {
+        if !matches!(kind, Kind::Tray | Kind::Widgets | Kind::Looks) {
             events::schedule_tick(panel.hwnd(), REFRESH_MS);
         }
         Ok(panel)
@@ -151,6 +153,10 @@ impl Panel {
 
     pub const fn monitor(&self) -> Monitor {
         self.anchor.monitor
+    }
+
+    pub const fn anchor(&self) -> Anchor {
+        self.anchor
     }
 
     pub const fn kind(&self) -> Kind {
@@ -184,7 +190,7 @@ impl Panel {
                 }
             }
             Kind::Calendar => self.data.usage = self.meter.read(),
-            Kind::Tray | Kind::Widgets => {}
+            Kind::Tray | Kind::Widgets | Kind::Looks => {}
         }
         self.ticks += 1;
     }
@@ -254,6 +260,7 @@ impl Panel {
             | Command::Open(_)
             | Command::Notifications
             | Command::AddWidget(_)
+            | Command::Choose(..)
             | Command::Done => {}
         }
     }
@@ -393,6 +400,9 @@ impl Panel {
         if self.kind == Kind::Tray {
             self.data.tray.clone_from(&state.tray);
         }
+        if self.kind == Kind::Looks {
+            self.data.looks.clone_from(&state.looks);
+        }
         let width = self.px(view::width(self.kind));
         let cards = cards(self.kind, &self.data);
         self.layout = Layout::new(cards, width, self.anchor.monitor.dpi, Frame::default());
@@ -406,7 +416,6 @@ impl Panel {
         } else {
             self.style.opacity
         };
-        let palette = &state.palette;
         let radius = self.px(self.style.radius) as f32;
         let scale = self.anchor.monitor.dpi as f32 / 96.0;
         gpu.draw(&self.canvas, scale, |painter| {
@@ -416,8 +425,14 @@ impl Panel {
                 right: self.rect.width(),
                 bottom: self.rect.height(),
             };
-            painter.fill(whole, radius, palette.background, opacity)?;
-            painter.outline(whole, radius, palette.text, 0.12)?;
+            surface::floating(
+                painter,
+                whole,
+                radius,
+                opacity,
+                &state.palette,
+                &state.style,
+            )?;
             painter.clipped(whole.inset(self.px(1)), || {
                 self.layout
                     .draw(gpu, painter, state, self.scroll, self.hover)

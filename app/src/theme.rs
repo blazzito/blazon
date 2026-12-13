@@ -75,6 +75,7 @@ impl Theme {
             background: colors.background.map_or(palette.background, |hex| hex.0),
             text: colors.text.map_or(palette.text, |hex| hex.0),
             accent: colors.accent.map_or(palette.accent, |hex| hex.0),
+            variety: colors.variety,
             ..palette
         }
     }

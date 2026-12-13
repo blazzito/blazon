@@ -2,7 +2,6 @@
 [[bar]]
 mode = "docked"
 size = 44
-opacity = 0.85
 start = ["launcher", "workspaces", "tasks"]
 center = []
 end = ["tray", "network", "volume", "clock", "session"]

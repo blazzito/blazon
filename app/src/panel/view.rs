@@ -1,13 +1,17 @@
 //! Medidas y dibujo de las tarjetas de un panel.
 
 use anyhow::Result;
+use blazon_config::Style;
 use blazon_core::{Rect, color::Rgb, scale};
 use blazon_win::{
     media::{Media, MediaCommand},
     tray::TrayIcon,
 };
 
-use super::content::{Card, Command, Kind, Month, Picture, Row, Target};
+use super::{
+    content::{Card, Command, Kind, Month, Picture, Row, Target},
+    designs,
+};
 use crate::{
     render::{Font, Gpu, Painter},
     state::State,
@@ -47,6 +51,8 @@ pub struct Frame {
     pub padding: i32,
     /// De cada tarjeta.
     pub radius: i32,
+    /// Las secciones van sin fondo.
+    pub bare: bool,
 }
 
 impl Default for Frame {
@@ -54,6 +60,7 @@ impl Default for Frame {
         Self {
             padding: 10,
             radius: 8,
+            bare: false,
         }
     }
 }
@@ -89,7 +96,7 @@ pub const fn width(kind: Kind) -> i32 {
         Kind::Sound | Kind::Connections => 360,
         Kind::Calendar => 312,
         Kind::Tray => TRAY_CELL * TRAY_COLUMNS + (10 + CARD_PADDING) * 2,
-        Kind::Widgets => 280,
+        Kind::Widgets | Kind::Looks => 280,
     }
 }
 
@@ -153,13 +160,18 @@ impl Layout {
 
     fn add_hits(&mut self, row: &Row, area: Rect) {
         match row {
-            Row::Media(_) => {
+            Row::Media(_) | Row::Cover(_) => {
+                let buttons = if matches!(row, Row::Cover(_)) {
+                    self.cover_buttons(area)
+                } else {
+                    self.row_buttons(area)
+                };
                 let commands = [
                     MediaCommand::Previous,
                     MediaCommand::Toggle,
                     MediaCommand::Next,
                 ];
-                for (area, command) in self.media_buttons(area).into_iter().zip(commands) {
+                for (area, command) in buttons.into_iter().zip(commands) {
                     self.hits.push(Hit {
                         area,
                         action: HitAction::Run(Command::Media(command)),
@@ -214,7 +226,11 @@ impl Layout {
             Row::Choice { command: None, .. }
             | Row::Meter { .. }
             | Row::Note(_)
-            | Row::Clock { .. } => {}
+            | Row::Clock { .. }
+            | Row::Digits { .. }
+            | Row::Dial { .. }
+            | Row::Arcs(_)
+            | Row::Rings(_) => {}
         }
     }
 
@@ -233,6 +249,7 @@ impl Layout {
                 layout: self,
                 gpu,
                 painter,
+                style: &state.style,
                 text: state.palette.text,
                 tone: state.palette.tone(card.turn),
                 hover: hover.map(|hit| hit.area),
@@ -281,9 +298,9 @@ impl Layout {
         }
     }
 
-    fn media_buttons(&self, row: Rect) -> [Rect; 3] {
+    fn row_buttons(&self, row: Rect) -> [Rect; 3] {
         let side = self.px(MEDIA_BUTTON);
-        let top = row.top + (row.height() - side) / 2;
+        let top = row.top + (self.px(COVER) - side) / 2;
         [3, 2, 1].map(|place| Rect {
             left: row.right - side * place,
             top,
@@ -316,7 +333,7 @@ impl Layout {
         }
     }
 
-    fn px(&self, logical: i32) -> i32 {
+    pub fn px(&self, logical: i32) -> i32 {
         scale(logical, self.dpi)
     }
 }
@@ -334,28 +351,38 @@ fn height(row: &Row) -> i32 {
         }
         Row::Note(_) => 32,
         Row::Clock { .. } => 108,
+        Row::Digits { .. } => designs::DIGITS,
+        Row::Dial { .. } => designs::DIAL,
+        Row::Arcs(_) => designs::ARCS,
+        Row::Rings(_) => designs::RINGS,
+        Row::Cover(_) => designs::COVER_ROW,
         Row::Memo { height, .. } => *height,
     }
 }
 
 /// Dibuja las filas de una tarjeta con su color.
-struct Look<'a> {
-    layout: &'a Layout,
-    gpu: &'a Gpu,
-    painter: &'a Painter<'a>,
-    text: Rgb,
-    tone: Rgb,
+pub struct Look<'a> {
+    pub layout: &'a Layout,
+    pub gpu: &'a Gpu,
+    pub painter: &'a Painter<'a>,
+    pub style: &'a Style,
+    pub text: Rgb,
+    pub tone: Rgb,
     hover: Option<Rect>,
     scroll: i32,
 }
 
 impl Look<'_> {
-    fn px(&self, logical: i32) -> i32 {
+    pub fn px(&self, logical: i32) -> i32 {
         self.layout.px(logical)
     }
 
+    pub fn scale(&self) -> f32 {
+        self.layout.dpi as f32 / 96.0
+    }
+
     /// De las coordenadas de la lista a las de la ventana.
-    const fn at(&self, area: Rect) -> Rect {
+    pub const fn at(&self, area: Rect) -> Rect {
         Rect {
             top: area.top - self.scroll,
             bottom: area.bottom - self.scroll,
@@ -363,13 +390,31 @@ impl Look<'_> {
         }
     }
 
-    fn hovers(&self, area: Rect) -> bool {
+    pub fn hovers(&self, area: Rect) -> bool {
         self.hover == Some(area)
     }
 
     /// Línea de color arriba y el mismo color que se apaga hacia abajo.
     fn card(&self, card: &Card, area: Rect) -> Result<()> {
-        let radius = self.px(self.layout.frame.radius) as f32;
+        if self.layout.frame.bare {
+            return match card.title {
+                "" => Ok(()),
+                title => {
+                    let inside = Rect {
+                        left: area.left + self.px(CARD_PADDING),
+                        right: area.right - self.px(CARD_PADDING),
+                        ..area
+                    };
+                    self.bare_title(title, inside)
+                }
+            };
+        }
+        let round = if self.style.brackets {
+            0
+        } else {
+            self.layout.frame.radius
+        };
+        let radius = self.px(round) as f32;
         let visible = self.at(area);
         self.painter.fill(visible, radius, self.text, 0.05)?;
         let tone = self.tone;
@@ -464,6 +509,11 @@ impl Look<'_> {
                 self.painter
                     .label(date, Font::Strong, below, self.tone, 1.0)
             }
+            Row::Digits { time, date } => self.digits(time, date, area),
+            Row::Dial { time, date, minute } => self.dial(time, date, *minute, area),
+            Row::Arcs(gauges) => self.arcs(gauges, area),
+            Row::Rings(gauges) => self.rings(gauges, area),
+            Row::Cover(media) => self.cover(media, area),
             Row::Memo {
                 text,
                 caret,
@@ -515,17 +565,18 @@ impl Look<'_> {
             ..visible
         };
         match &media.cover {
-            Some(cover_image) => self.painter.image(cover_image, cover)?,
+            Some(image) => {
+                let tint = self.style.tinted.then_some(self.tone);
+                let radius = if self.style.brackets { 0 } else { self.px(6) };
+                self.painter.picture(image, cover, radius as f32, tint)?;
+            }
             None => {
                 let radius = self.px(6) as f32;
                 self.painter.fill(cover, radius, self.tone, 0.18)?;
                 self.painter.glyph('\u{E8D6}', cover, self.tone)?;
             }
         }
-        let buttons = self.layout.media_buttons(Rect {
-            bottom: area.top + side,
-            ..area
-        });
+        let buttons = self.layout.row_buttons(area);
         let middle = visible.top + side / 2;
         let text = Rect {
             left: cover.right + self.px(12),
@@ -546,26 +597,7 @@ impl Look<'_> {
             .label(&media.title, Font::Row, title, self.text, 1.0)?;
         self.painter
             .label(&media.artist, Font::Hint, artist, self.text, 0.65)?;
-        let play = if media.playing {
-            '\u{E769}'
-        } else {
-            '\u{E768}'
-        };
-        // Las zonas activas se calculan con el alto de la fila completa.
-        let hits = self.layout.media_buttons(area);
-        for ((button, hit), symbol) in buttons
-            .into_iter()
-            .zip(hits)
-            .zip(['\u{E892}', play, '\u{E893}'])
-        {
-            let button = self.at(button);
-            if self.hovers(hit) {
-                let radius = button.height() as f32 / 2.0;
-                self.painter.fill(button, radius, self.text, 0.12)?;
-            }
-            self.painter.glyph(symbol, button, self.text)?;
-        }
-        Ok(())
+        self.media_buttons(media, buttons)
     }
 
     /// Un fader de mezclador, tumbado.
@@ -588,7 +620,7 @@ impl Look<'_> {
         match picture {
             _ if muted => self.painter.glyph('\u{E74F}', icon, self.text)?,
             Picture::Symbol(symbol) => self.painter.glyph(*symbol, icon, self.text)?,
-            Picture::App(app) => self.painter.icon(app, icon, self.text)?,
+            Picture::App(app) => self.painter.icon(app, icon, self.text, None)?,
         }
         let rail = self.layout.rail(area);
         let active = self.hover.is_some_and(|hover| {
@@ -725,6 +757,22 @@ impl Look<'_> {
             bottom: label.bottom + self.px(8),
             ..visible
         };
+        if self.style.segments {
+            const SEGMENTS: i32 = 36;
+            let lit = (percent.min(100) as i32 * SEGMENTS + 50) / 100;
+            for index in 0..SEGMENTS {
+                let left = bar.left + bar.width() * index / SEGMENTS;
+                let next = bar.left + bar.width() * (index + 1) / SEGMENTS;
+                let segment = Rect {
+                    left,
+                    right: next - self.px(2),
+                    ..bar
+                };
+                let opacity = if index < lit { 1.0 } else { 0.18 };
+                self.painter.fill(segment, 0.0, self.tone, opacity)?;
+            }
+            return Ok(());
+        }
         let radius = bar.height() as f32 / 2.0;
         self.painter.fill(bar, radius, self.text, 0.10)?;
         let filled = Rect {
@@ -824,7 +872,7 @@ impl Look<'_> {
     }
 
     /// Texto pegado a la derecha. Devuelve dónde empieza.
-    fn right_label(
+    pub fn right_label(
         &self,
         text: &str,
         font: Font,

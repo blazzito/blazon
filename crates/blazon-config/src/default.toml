@@ -1,27 +1,31 @@
 # Configuración de Blazon. Los cambios se aplican al guardar.
 # Si hay un error, se mantiene la configuración anterior y la barra avisa.
 
-# "floating", "island", "dock", "frame", "minimal", "classic", o el nombre de
-# un archivo tuyo en la carpeta themes, junto a este.
-theme = "floating"
+# Dónde está todo: "floating", "island", "dock", "frame", "minimal", "classic",
+# o el nombre de un archivo tuyo en la carpeta layouts, junto a este.
+layout = "floating"
 
-# Lo que escribas aquí abajo manda sobre el tema. Quita el # para usarlo.
+# Cómo se ve: "blazzito", "holograma", o un archivo tuyo en la carpeta themes.
+theme = "blazzito"
 
-# Lado de la barra: "top", "bottom", "left", "right" o "auto" (el del tema).
+# Lo que escribas aquí abajo manda sobre los dos. Quita el # para usarlo.
+
+# Lado de la barra: "top", "bottom", "left", "right" o "auto" (el de la
+# distribución).
 # También se cambia con el clic derecho sobre ella.
 # position = "auto"
 
 # Oculta la barra de Windows mientras Blazon está abierto.
 # hide_windows_taskbar = true
 
-[colors]
+# [colors]
 # De dónde sale el color: "wallpaper" (el fondo), "windows" (el acento del
 # sistema), un color como "#7aa2f7" o una imagen: 'C:\Fotos\mar.jpg' (con ').
-source = "wallpaper"
+# source = "wallpaper"
 # "auto" sigue a Windows; "dark" y "light" lo fijan.
-mode = "auto"
-# Cuánto se tiñe el fondo: de 0.0 (gris) a 1.0.
-tint = 0.7
+# mode = "auto"
+# tint = 0.7              # cuánto se tiñe el fondo: de 0.0 (gris) a 1.0
+# variety = 1.0           # cuánto cambia el tono de unas secciones a otras
 # Para fijar colores sueltos:
 # background = "#101018"
 # text = "#f0f0f5"
@@ -60,14 +64,30 @@ tint = 0.7
 # [widgets]
 # Aspecto de los widgets del escritorio. Se añaden y se colocan con el clic
 # derecho sobre la barra.
-# radius = 14
+# frame = "none"          # "card" en una tarjeta, "none" sin caja, "projection" como un holograma
+# radius = 14             # este y los dos siguientes, solo para las tarjetas
 # opacity = 0.6
 # blur = true
+# tilt = 0.0              # perspectiva: de 0.0 a 1.0
+# clock = "digits"        # "digits" o "ring"
+# media = "cover"         # "row" o "cover"
+# system = "arcs"         # "bars", "arcs" o "rings"
 
 # [style]
 # font = "Segoe UI Variable Text"
+# display = "Segoe UI Variable Display"   # letra de los números grandes
+# display_weight = 600    # su grosor, de 100 a 900
+# Todo esto va de 0.0 a 1.0:
+# bar_opacity = 0.72
+# border = 0.35           # línea de color alrededor de barras y paneles
+# glow = 0.0              # luz alrededor de los widgets sin caja
+# shadow = 0.75           # sombra detrás de ellos
+# scanlines = 0.0         # líneas horizontales
+# brackets = false        # marca solo las esquinas, en lugar de un borde
+# segments = false        # divide los indicadores en tramos
+# tinted = false          # iconos y carátulas del color del tema
 
-# Definir barras aquí sustituye a todas las del tema. Estos son los valores
+# Definir barras aquí sustituye a todas las de la distribución. Estos son los valores
 # iniciales; puedes repetir [[bar]] para tener varias.
 # [[bar]]
 # monitor = "all"         # "all", "primary" o un número: 1, 2...
@@ -78,7 +98,7 @@ tint = 0.7
 # size = 48               # grosor, en píxeles lógicos
 # margin = 8              # separación en "floating" e "island"
 # radius = 14             # esquinas en "floating" e "island"
-# opacity = 0.8           # de 0.0 a 1.0
+# opacity = 0.8           # de 0.0 a 1.0; si falta, la del tema
 # blur = true             # desenfoca lo de detrás; requiere las transparencias de Windows
 # tasks = "main"          # "main": todas en el monitor principal; en los demás, solo lo abierto en ellos
 #                         # "all": todas en cada barra

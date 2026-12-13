@@ -9,6 +9,7 @@ use crate::{
     INDICATOR_CLASS, events, modules,
     render::{Canvas, Font, Gpu},
     state::State,
+    surface,
     window::Window,
 };
 
@@ -73,8 +74,12 @@ impl Indicator {
                 bottom: px(SIZE.1),
             };
             let radius = px(RADIUS) as f32;
-            painter.fill(whole, radius, palette.background, 0.96)?;
-            painter.outline(whole, radius, tone, 0.7 * opacity)?;
+            if state.style.brackets {
+                surface::floating(painter, whole, 0.0, 0.94, palette, &state.style)?;
+            } else {
+                painter.fill(whole, radius, palette.background, 0.96)?;
+                painter.outline(whole, radius, tone, 0.7 * opacity)?;
+            }
             let symbol = Rect {
                 left: px(10),
                 right: px(50),

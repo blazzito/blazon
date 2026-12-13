@@ -1,8 +1,17 @@
-//! Un widget: una tarjeta con su ventana, detrás de todas las demás.
+//! Un widget: su ventana, detrás de todas las demás, y su diseño.
 
 use anyhow::Result;
-use blazon_config::{Widget as Config, WidgetKind, WidgetStyle, clamp_zoom};
-use blazon_core::{Rect, color::Palette, input::TextInput, scale};
+use blazon_config::{
+    ClockDesign, Design, MediaDesign, SystemDesign, Widget as Config, WidgetFrame, WidgetKind,
+    WidgetStyle, clamp_zoom,
+};
+use blazon_core::{
+    Rect,
+    color::{Palette, Rgb},
+    input::TextInput,
+    scale,
+    tilt::Tilt,
+};
 use blazon_win::{clipboard, desktop, monitors::Monitor};
 use windows::{
     Graphics::SizeInt32,
@@ -28,8 +37,9 @@ use crate::{
         content::{self, Card, Command, Row},
         view::{self, Frame, HitAction, Layout},
     },
-    render::{Canvas, Font, Gpu},
+    render::{Canvas, Font, Gpu, Light, Painter},
     state::State,
+    surface,
     window::Window,
 };
 
@@ -38,6 +48,12 @@ use crate::{
 const GRID: i32 = 8;
 const CLOSE: i32 = 24;
 const MEMO_MIN: i32 = 96;
+/// Sin caja, sitio alrededor para la luz y la sombra.
+const HALO: i32 = 22;
+/// Alto de la base de un holograma.
+const BASE: i32 = 30;
+/// Cuánto más lejos queda el borde lejano de un widget muy girado.
+const DEPTH: f32 = 0.42;
 /// Un texto pegado más largo se corta.
 const MAX_NOTE: usize = 20_000;
 
@@ -61,8 +77,13 @@ pub struct Widget {
     monitor: Monitor,
     layout: Layout,
     rect: Rect,
+    /// Lo que se aparta de otros, en píxeles. No se guarda.
+    shift: i32,
     hover: Option<usize>,
     drawn: Option<Drawn>,
+    tilt: Option<Tilt>,
+    /// Ya se ha visto: no vuelve a encenderse.
+    shown: bool,
     /// Meses que se ha alejado del actual.
     month: i32,
     /// Texto que se está escribiendo, y la ventana que tenía el foco.
@@ -89,7 +110,7 @@ impl Widget {
         };
         let window = Window::grounded(instance, WIDGET_CLASS, rect)?;
         let backdrop = blur
-            .filter(|_| style.blur && style.opacity < 1.0)
+            .filter(|_| style.frame == WidgetFrame::Card && style.blur && style.opacity < 1.0)
             .and_then(|blur| blur.attach(window.hwnd()).ok());
         Ok(Self {
             canvas: gpu.canvas(window.hwnd(), (1, 1))?,
@@ -100,8 +121,11 @@ impl Widget {
             monitor,
             layout: Layout::new(Vec::new(), 0, monitor.dpi, Frame::default()),
             rect,
+            shift: 0,
             hover: None,
             drawn: None,
+            tilt: None,
+            shown: false,
             month: 0,
             writing: None,
             sampling: false,
@@ -118,6 +142,37 @@ impl Widget {
 
     pub const fn monitor(&self) -> Monitor {
         self.monitor
+    }
+
+    /// Donde pide la configuración, sin apartarse.
+    pub const fn wanted(&self) -> Rect {
+        Rect {
+            top: self.rect.top - self.shift,
+            bottom: self.rect.bottom - self.shift,
+            ..self.rect
+        }
+    }
+
+    /// Lo que de verdad ocupa: la luz de alrededor puede pisar otra.
+    pub fn body(&self, rect: Rect) -> Rect {
+        rect.inset(self.px(self.frame().padding / 2))
+    }
+
+    pub fn shift_to(&mut self, shift: i32) -> Result<()> {
+        if shift != self.shift {
+            let rect = Rect {
+                top: self.rect.top + shift - self.shift,
+                bottom: self.rect.bottom + shift - self.shift,
+                ..self.rect
+            };
+            self.shift = shift;
+            self.rect = rect;
+            self.window.set_rect(rect)?;
+            if let Some(drawn) = &mut self.drawn {
+                drawn.rect = rect;
+            }
+        }
+        Ok(())
     }
 
     pub fn is_covered(&self) -> bool {
@@ -149,6 +204,10 @@ impl Widget {
         state: &State,
         editing: bool,
     ) -> Result<()> {
+        let first = self.drawn.is_none();
+        if !first {
+            self.turn(gpu, false)?;
+        }
         let cards = self.cards(gpu, shared);
         let same = self.drawn.as_ref().is_some_and(|drawn| {
             drawn.palette == state.palette
@@ -157,14 +216,17 @@ impl Widget {
                 && drawn.rect == self.rect
                 && drawn.cards == cards
         });
-        let first = self.drawn.is_none();
         if same || (!first && !editing && self.writing.is_none() && self.is_covered()) {
             return Ok(());
         }
         let width = self.width();
         self.layout = Layout::new(cards.clone(), width, self.dpi(), self.frame());
         self.hover = self.hover.filter(|&index| index < self.layout.hits.len());
-        self.place(gpu, (width, self.layout.height))?;
+        let base = match self.style.frame {
+            WidgetFrame::Projection => self.px(BASE),
+            WidgetFrame::Card | WidgetFrame::None => 0,
+        };
+        self.place(gpu, (width, self.layout.height + base))?;
         self.draw(gpu, state, editing)?;
         self.drawn = Some(Drawn {
             cards,
@@ -173,27 +235,102 @@ impl Widget {
             editing,
             rect: self.rect,
         });
-        if first {
+        if first && self.drawn.is_some() {
+            self.turn(gpu, !self.shown)?;
+            self.shown = true;
             self.window.show();
         }
         Ok(())
     }
 
+    /// Girado hacia el centro de su pantalla, tanto más cuanto más lejos.
+    fn wanted_tilt(&self) -> Option<Tilt> {
+        let screen = self.monitor.rect;
+        let middle = |rect: Rect| (rect.left + rect.right) as f32 / 2.0;
+        let away = (middle(self.rect) - middle(screen)) / (screen.width() as f32 / 2.0);
+        let depth = self.style.tilt * DEPTH * (away.abs() * 1.2).min(1.0);
+        (depth > 0.02).then(|| Tilt {
+            width: self.rect.width() as f32,
+            height: self.rect.height() as f32,
+            depth,
+            right: away > 0.0,
+        })
+    }
+
+    /// Lo gira el compositor: no hace falta volver a dibujarlo.
+    fn turn(&mut self, gpu: &Gpu, appearing: bool) -> Result<()> {
+        let switch_on = appearing && self.style.frame == WidgetFrame::Projection;
+        let tilt = self.wanted_tilt();
+        if tilt != self.tilt || switch_on {
+            self.tilt = tilt;
+            gpu.pose(&self.canvas, tilt, switch_on)?;
+        }
+        Ok(())
+    }
+
+    /// El punto del dibujo que se ve en ese sitio de la ventana.
+    fn flat(&self, x: i32, y: i32) -> (i32, i32) {
+        self.tilt.map_or((x, y), |tilt| {
+            let (x, y) = tilt.flatten((x as f32, y as f32));
+            (x.round() as i32, y.round() as i32)
+        })
+    }
+
+    /// Pasa al siguiente diseño de su clase.
+    pub fn change_design(&mut self) {
+        self.config.design = (self.config.design + 1) % self.config.kind.designs();
+        self.drawn = None;
+    }
+
+    fn clock(&self, shared: &Shared) -> Card {
+        let (time, date) = (shared.time.clone(), clock::long_date());
+        let row = match self.style.clock.after(self.config.design) {
+            ClockDesign::Ring => Row::Dial {
+                time,
+                date: clock::format_date("ddd d MMM", clock::today()),
+                minute: u32::from(clock::now().wMinute),
+            },
+            ClockDesign::Digits if self.is_bare() => Row::Digits { time, date },
+            ClockDesign::Digits => Row::Clock { time, date },
+        };
+        content::card("", 0.0, vec![row])
+    }
+
     fn cards(&self, gpu: &Gpu, shared: &Shared) -> Vec<Card> {
         vec![match self.config.kind {
-            WidgetKind::Clock => content::card(
-                "",
-                0.0,
-                vec![Row::Clock {
-                    time: shared.time.clone(),
-                    date: clock::long_date(),
-                }],
-            ),
-            WidgetKind::Media => content::media(shared.media.as_ref()),
+            WidgetKind::Clock => self.clock(shared),
+            WidgetKind::Media => match (&shared.media, self.media_design()) {
+                (Some(media), MediaDesign::Cover) => {
+                    content::card("", 0.85, vec![Row::Cover(media.clone())])
+                }
+                (media, _) => content::media(media.as_ref()),
+            },
             WidgetKind::Calendar => content::month(self.month),
-            WidgetKind::System => content::system(shared.usage),
+            WidgetKind::System => match self.system_design() {
+                SystemDesign::Bars => content::system(shared.usage),
+                SystemDesign::Arcs => {
+                    let row = Row::Arcs(content::gauges(shared.usage));
+                    content::card("Sistema", 0.4, vec![row])
+                }
+                SystemDesign::Rings => {
+                    let row = Row::Rings(content::gauges(shared.usage));
+                    content::card("Sistema", 0.4, vec![row])
+                }
+            },
             WidgetKind::Note => content::card("Nota", 0.15, vec![self.memo(gpu)]),
         }]
+    }
+
+    fn media_design(&self) -> MediaDesign {
+        self.style.media.after(self.config.design)
+    }
+
+    fn system_design(&self) -> SystemDesign {
+        self.style.system.after(self.config.design)
+    }
+
+    fn is_bare(&self) -> bool {
+        self.style.frame != WidgetFrame::Card
     }
 
     fn memo(&self, gpu: &Gpu) -> Row {
@@ -226,17 +363,82 @@ impl Widget {
         gpu.draw(&self.canvas, self.scale(), |painter| {
             let whole = self.whole();
             let radius = self.px(self.style.radius) as f32;
-            painter.fill(whole, radius, palette.background, opacity)?;
             let hover = self.hover.filter(|_| !editing);
-            self.layout.draw(gpu, painter, state, 0, hover)?;
-            if !editing {
-                return painter.outline(whole, radius, palette.text, 0.10);
+            if self.is_bare() {
+                self.draw_bare(gpu, painter, state, hover)?;
+            } else {
+                surface::floating(painter, whole, radius, opacity, palette, &state.style)?;
+                self.layout.draw(gpu, painter, state, 0, hover)?;
             }
+            if !editing {
+                return Ok(());
+            }
+            // Un fondo tenue, para ver qué se coge.
+            painter.fill(whole, radius, palette.accent, 0.08)?;
             painter.outline(whole, radius, palette.accent, 1.0)?;
             let close = self.close_area();
             painter.fill(close, close.height() as f32 / 2.0, palette.attention, 1.0)?;
             painter.label("✕", Font::Badge, close, palette.on_attention(), 1.0)
         })
+    }
+
+    /// Sin caja: lo dibujado, con su luz y su sombra.
+    fn draw_bare(
+        &self,
+        gpu: &Gpu,
+        painter: &Painter,
+        state: &State,
+        hover: Option<usize>,
+    ) -> Result<()> {
+        let style = &state.style;
+        let accent = state.palette.accent;
+        let light = Light {
+            glow: style.glow,
+            shadow: style.shadow,
+            color: accent,
+        };
+        let whole = self.whole();
+        let projected = self.style.frame == WidgetFrame::Projection;
+        painter.scanned(style.scanlines, whole, || {
+            if projected {
+                self.draw_beam(painter, accent)?;
+            }
+            painter.lit(light, |painter| {
+                if projected {
+                    self.draw_base(painter, accent)?;
+                }
+                self.layout.draw(gpu, painter, state, 0, hover)
+            })
+        })
+    }
+
+    /// Centro y radios de la base de un holograma.
+    fn base(&self) -> ((f32, f32), (f32, f32)) {
+        let unit = self.scale();
+        let center = (
+            self.rect.width() as f32 / 2.0,
+            self.rect.height() as f32 - 20.0 * unit,
+        );
+        (center, (self.rect.width() as f32 * 0.27, 8.0 * unit))
+    }
+
+    fn draw_beam(&self, painter: &Painter, color: Rgb) -> Result<()> {
+        let ((x, y), (wide, _)) = self.base();
+        let edge = self.px(6) as f32;
+        painter.beam(
+            (x - wide, x + wide, y),
+            (edge, self.rect.width() as f32 - edge, 0.0),
+            color,
+            0.34,
+        )
+    }
+
+    fn draw_base(&self, painter: &Painter, color: Rgb) -> Result<()> {
+        let (center, (wide, high)) = self.base();
+        let unit = self.scale();
+        painter.ellipse(center, (wide, high), 1.6 * unit, color, 0.95)?;
+        painter.ellipse(center, (wide * 1.22, high * 1.35), unit, color, 0.3)?;
+        painter.ellipse(center, (wide * 0.62, high * 0.55), 0.0, color, 0.55)
     }
 
     /// Sin salirse de su monitor.
@@ -245,7 +447,7 @@ impl Widget {
         let offset = |logical| scale(logical, self.monitor.dpi);
         let fit = |start: i32, from: i32, to: i32| start.min(to).max(from);
         let left = screen.left + offset(self.config.x);
-        let top = screen.top + offset(self.config.y);
+        let top = screen.top + offset(self.config.y) + self.shift;
         self.set_rect(
             gpu,
             sized(
@@ -292,6 +494,7 @@ impl Widget {
         let screen = self.monitor.rect;
         self.config.x = snap(left - screen.left);
         self.config.y = snap(top - screen.top);
+        self.shift = 0;
         let offset = |logical| scale(logical, self.monitor.dpi);
         let rect = sized(
             (screen.left + offset(self.config.x)).clamp(screen.left, screen.right - size.0),
@@ -315,7 +518,10 @@ impl Widget {
 
     /// Devuelve si ha cambiado lo que se ve.
     pub fn pointer(&mut self, at: Option<(i32, i32)>) -> bool {
-        let hover = at.and_then(|(x, y)| self.hit_at(x, y));
+        let hover = at.and_then(|(x, y)| {
+            let (x, y) = self.flat(x, y);
+            self.hit_at(x, y)
+        });
         let changed = hover != self.hover;
         self.hover = hover;
         changed
@@ -323,6 +529,7 @@ impl Widget {
 
     /// La orden que haya en ese punto, si no la puede atender él mismo.
     pub fn click(&mut self, gpu: &Gpu, x: i32, y: i32) -> Option<Command> {
+        let (x, y) = self.flat(x, y);
         let hit = self.layout.hits[self.hit_at(x, y)?].clone();
         match hit.action {
             HitAction::Run(Command::Month(0)) => self.month = 0,
@@ -335,6 +542,7 @@ impl Widget {
     }
 
     pub fn closes_at(&self, x: i32, y: i32) -> bool {
+        let (x, y) = self.flat(x, y);
         self.close_area().contains(x, y)
     }
 
@@ -457,13 +665,26 @@ impl Widget {
     }
 
     fn width(&self) -> i32 {
-        self.px(match self.config.kind {
-            WidgetKind::Clock => 320,
-            WidgetKind::Media => 340,
+        let design = self.config.design;
+        let content = match self.config.kind {
+            WidgetKind::Clock => match self.style.clock.after(design) {
+                ClockDesign::Ring => 256,
+                ClockDesign::Digits if self.is_bare() => 420,
+                ClockDesign::Digits => 320,
+            },
+            WidgetKind::Media => match self.media_design() {
+                MediaDesign::Cover => 240,
+                MediaDesign::Row => 340,
+            },
             WidgetKind::Note => 260,
             WidgetKind::Calendar => 296,
-            WidgetKind::System => 260,
-        })
+            WidgetKind::System => match self.system_design() {
+                SystemDesign::Bars => 260,
+                SystemDesign::Arcs => 340,
+                SystemDesign::Rings => 312,
+            },
+        };
+        self.px(content + self.frame().padding * 2)
     }
 
     fn memo_width(&self) -> i32 {
@@ -472,8 +693,9 @@ impl Widget {
 
     fn frame(&self) -> Frame {
         Frame {
-            padding: 0,
+            padding: if self.is_bare() { HALO } else { 0 },
             radius: self.style.radius,
+            bare: self.is_bare(),
         }
     }
 

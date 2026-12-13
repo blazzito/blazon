@@ -1,7 +1,7 @@
 //! Una barra: su ventana, su espacio reservado y sus elementos.
 
 use anyhow::Result;
-use blazon_config::{Bar as BarConfig, Mode, Tasks, Visibility};
+use blazon_config::{Bar as BarConfig, Mode, Style, Tasks, Visibility};
 use blazon_core::{Edge, Rect, layout, scale};
 use blazon_win::{appbar::AppBar, monitors::Monitor};
 use windows::{
@@ -22,6 +22,7 @@ use crate::{
     panel::Anchor,
     render::{Canvas, Font, Gpu, Painter},
     state::{Mark, Scope, State},
+    surface,
     window::{self, Window},
 };
 
@@ -34,6 +35,15 @@ const DOT_THICKNESS: i32 = 8;
 /// Lo que queda a la vista de una barra oculta, para poder llamarla.
 const PEEK: i32 = 2;
 
+/// Dónde va una barra.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub edge: Edge,
+    /// Forma parte de un marco: sus líneas no casarían con las esquinas.
+    pub framed: bool,
+    pub monitor: Monitor,
+}
+
 pub struct Bar {
     // Se sueltan en este orden: superficie, reserva, desenfoque y ventana.
     canvas: Canvas,
@@ -42,6 +52,7 @@ pub struct Bar {
     window: Window,
     config: BarConfig,
     edge: Edge,
+    framed: bool,
     monitor: Monitor,
     /// Franja concedida por Explorer, márgenes incluidos.
     strip: Rect,
@@ -61,8 +72,11 @@ impl Bar {
         blur: Option<&Blur>,
         instance: HINSTANCE,
         config: BarConfig,
-        edge: Edge,
-        monitor: Monitor,
+        Place {
+            edge,
+            framed,
+            monitor,
+        }: Place,
         state: &State,
     ) -> Result<Self> {
         let start = Rect {
@@ -72,10 +86,13 @@ impl Bar {
         };
         let window = Window::new(instance, BAR_CLASS, start)?;
         let backdrop = match blur {
-            Some(blur) if config.blur && config.opacity < 1.0 => blur
-                .attach(window.hwnd())
-                .inspect_err(|error| log(&format!("barra sin desenfoque: {error:#}")))
-                .ok(),
+            Some(blur)
+                if config.blur && config.opacity.unwrap_or(state.style.bar_opacity) < 1.0 =>
+            {
+                blur.attach(window.hwnd())
+                    .inspect_err(|error| log(&format!("barra sin desenfoque: {error:#}")))
+                    .ok()
+            }
             _ => None,
         };
         let mut bar = Self {
@@ -86,6 +103,7 @@ impl Bar {
             tucked: config.visibility == Visibility::Autohide,
             config,
             edge,
+            framed,
             monitor,
             strip: Rect::default(),
             rect: Rect::default(),
@@ -382,12 +400,19 @@ impl Bar {
                 right: self.rect.width(),
                 bottom: self.rect.height(),
             };
-            painter.fill(
-                area,
-                self.radius() as f32,
-                palette.background,
-                self.opacity(),
-            )?;
+            let opacity = self.opacity(&state.style);
+            match self.config.mode {
+                Mode::Docked if self.framed => {
+                    painter.fill(area, 0.0, palette.background, opacity)?;
+                }
+                Mode::Docked => {
+                    surface::docked(painter, area, self.edge, opacity, palette, &state.style)?;
+                }
+                Mode::Floating | Mode::Island => {
+                    let radius = self.radius() as f32;
+                    surface::floating(painter, area, radius, opacity, palette, &state.style)?;
+                }
+            }
             for (index, (item, area)) in self.items.iter().enumerate() {
                 self.draw_item(gpu, painter, state, item, *area, self.hover == Some(index))?;
             }
@@ -408,7 +433,12 @@ impl Bar {
         if item.content != Content::Dot && (hover || item.active) {
             let tint = if hover { 0.14 } else { 0.08 };
             let inset = area.inset(self.px(3));
-            painter.fill(inset, self.px(8) as f32, palette.text, tint)?;
+            if state.style.brackets {
+                painter.fill(inset, 0.0, palette.accent, tint)?;
+                painter.brackets(inset, self.px(6), palette.accent, 0.4 + tint * 3.0)?;
+            } else {
+                painter.fill(inset, self.px(8) as f32, palette.text, tint)?;
+            }
         }
         match &item.content {
             Content::Glyph(symbol) => painter.glyph(*symbol, area, palette.text),
@@ -443,7 +473,9 @@ impl Bar {
             } => {
                 let side = self.px(self.config.size / 2);
                 let picture = centered(area, side, side, false);
-                painter.icon(app, picture, palette.text)?;
+                // Bajo el puntero, con sus colores.
+                let tint = (state.style.tinted && !hover).then_some(palette.accent);
+                painter.icon(app, picture, palette.text, tint)?;
                 if let Some(mark) = mark {
                     self.draw_mark(gpu, painter, state, mark, picture)?;
                 }
@@ -575,11 +607,12 @@ impl Bar {
 
     /// Sin el desenfoque que pide el tema, un fondo muy transparente no se
     /// leería: se hace casi opaco.
-    pub fn opacity(&self) -> f32 {
+    pub fn opacity(&self, style: &Style) -> f32 {
+        let opacity = self.config.opacity.unwrap_or(style.bar_opacity);
         if self.config.blur && self.backdrop.is_none() {
-            self.config.opacity.max(0.92)
+            opacity.max(if style.glow > 0.0 { 0.75 } else { 0.92 })
         } else {
-            self.config.opacity
+            opacity
         }
     }
 

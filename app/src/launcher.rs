@@ -27,6 +27,7 @@ use crate::{
     events::Key,
     render::{Canvas, Font, Gpu, Painter},
     state::State,
+    surface,
     window::Window,
 };
 
@@ -305,8 +306,14 @@ impl Launcher {
                 right: self.width(),
                 bottom: height,
             };
-            painter.fill(panel, radius as f32, palette.background, opacity)?;
-            painter.outline(panel, radius as f32, palette.text, 0.12)?;
+            surface::floating(
+                painter,
+                panel,
+                radius as f32,
+                opacity,
+                palette,
+                &state.style,
+            )?;
             self.draw_field(gpu, painter, state)?;
             let line = Rect {
                 top: self.px(FIELD),
@@ -400,8 +407,9 @@ impl Launcher {
             right: left + self.px(ICON),
             ..area.inset_vertical(inset)
         };
+        let tint = (state.style.tinted && !selected).then_some(palette.accent);
         match (&found.choice, found.symbol) {
-            (Choice::App(app), None) => painter.icon(app, picture, palette.text)?,
+            (Choice::App(app), None) => painter.icon(app, picture, palette.text, tint)?,
             (_, symbol) => painter.glyph(symbol.unwrap_or('\u{E756}'), picture, palette.text)?,
         }
         let (hint, color, opacity) = if selected && self.confirming {
@@ -416,7 +424,20 @@ impl Launcher {
             right,
             ..area
         };
-        painter.label(hint, Font::Hint, hint_area, color, opacity)?;
+        if found.new && color == palette.text {
+            let badge = hint_area.inset_vertical(self.px(11));
+            let badge = Rect {
+                left: badge.left - self.px(9),
+                right: badge.right + self.px(9),
+                ..badge
+            };
+            let radius = badge.height() as f32 / 2.0;
+            painter.fill(badge, radius, palette.accent, 0.22)?;
+            painter.outline(badge, radius, palette.accent, 0.8)?;
+            painter.label(hint, Font::Hint, hint_area, palette.accent, 1.0)?;
+        } else {
+            painter.label(hint, Font::Hint, hint_area, color, opacity)?;
+        }
         let name = Rect {
             left: picture.right + self.px(12),
             right: hint_area.left - self.px(12),

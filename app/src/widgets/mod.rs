@@ -1,7 +1,7 @@
 //! Widgets del escritorio y su modo edición.
 //!
 //! Nada los despierta salvo el reloj, lo que se reproduce y, si hay uno de
-//! sistema a la vista, una consulta cada tres segundos. Lo que tapan otras
+//! sistema a la vista, una consulta cada cinco segundos. Lo que tapan otras
 //! ventanas no se dibuja ni se consulta.
 
 mod widget;
@@ -33,7 +33,7 @@ use crate::{
 };
 use widget::Widget;
 
-const SAMPLE_MS: u32 = 3000;
+const SAMPLE_MS: u32 = 5000;
 /// Tras dejar de escribir, se guarda la nota.
 const SAVE_MS: u32 = 1500;
 /// Separación al colocar uno nuevo, en píxeles lógicos.
@@ -154,6 +154,25 @@ impl Widgets {
         for widget in &mut self.list {
             widget.refresh(gpu, &self.shared, state, self.editing)?;
         }
+        if self.editing {
+            return Ok(());
+        }
+        self.spread()
+    }
+
+    /// Otro tema puede hacerlos más grandes: los que se pisarían bajan hasta
+    /// donde caben. Si no caben, se quedan donde estaban.
+    fn spread(&mut self) -> Result<()> {
+        let mut order: Vec<usize> = (0..self.list.len()).collect();
+        order.sort_by_key(|&index| self.list[index].wanted().top);
+        let mut placed: Vec<Rect> = Vec::new();
+        for index in order {
+            let widget = &mut self.list[index];
+            let body = widget.body(widget.wanted());
+            let shift = clear_of(&placed, body, widget.monitor().rect.bottom);
+            widget.shift_to(shift)?;
+            placed.push(widget.body(widget.rect()));
+        }
         Ok(())
     }
 
@@ -251,6 +270,7 @@ impl Widgets {
             x: logical(x - monitor.rect.left),
             y: logical(y - monitor.rect.top),
             zoom: 1.0,
+            design: 0,
             text: String::new(),
         });
         self.write();
@@ -272,6 +292,19 @@ impl Widgets {
         self.list.retain(|widget| widget.hwnd() != hwnd);
         self.follow_media();
         self.save();
+    }
+
+    pub fn has_designs(&self, hwnd: HWND) -> bool {
+        let widget = self.list.iter().find(|widget| widget.hwnd() == hwnd);
+        widget.is_some_and(|widget| widget.config.kind.designs() > 1)
+    }
+
+    /// Pasa al siguiente diseño.
+    pub fn change_design(&mut self, hwnd: HWND) {
+        if let Some(widget) = self.find(hwnd) {
+            widget.change_design();
+            self.save();
+        }
     }
 
     pub fn pointer(
@@ -399,6 +432,20 @@ impl Widgets {
     }
 }
 
+/// Cuánto tiene que bajar `rect` para no pisar a ninguno, sin pasar de `bottom`.
+fn clear_of(placed: &[Rect], rect: Rect, bottom: i32) -> i32 {
+    let mut moved = rect;
+    while let Some(other) = placed.iter().find(|other| other.intersects(moved)) {
+        let height = moved.height();
+        moved.top = other.bottom;
+        moved.bottom = moved.top + height;
+        if moved.bottom > bottom {
+            return 0;
+        }
+    }
+    moved.top - rect.top
+}
+
 /// Primer sitio libre, por columnas desde la derecha. Si no hay ninguno, la
 /// esquina.
 fn free_spot(taken: &[Rect], area: Rect, spacing: i32) -> (i32, i32) {
@@ -427,6 +474,20 @@ fn free_spot(taken: &[Rect], area: Rect, spacing: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widgets_that_grow_make_room() {
+        let rect = |top: i32, bottom: i32| Rect {
+            left: 0,
+            top,
+            right: 100,
+            bottom,
+        };
+        let placed = [rect(0, 120), rect(120, 200)];
+        assert_eq!(clear_of(&placed, rect(100, 150), 1000), 100);
+        assert_eq!(clear_of(&placed, rect(200, 250), 1000), 0);
+        assert_eq!(clear_of(&placed, rect(100, 150), 220), 0);
+    }
 
     #[test]
     fn new_widgets_do_not_pile_up() {

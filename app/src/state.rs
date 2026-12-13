@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use blazon_config::Style;
 use blazon_core::color::Palette;
 use blazon_win::{
     apps::Icon, badges::Badge, desktops::Desktops, network::Network, tasks::Window, tray::TrayIcon,
@@ -9,8 +10,11 @@ use blazon_win::{
 };
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::HMONITOR};
 
+use crate::panel::Looks;
+
 pub struct State {
     pub palette: Palette,
+    pub style: Style,
     pub time: String,
     pub date: String,
     pub desktops: Desktops,
@@ -28,6 +32,8 @@ pub struct State {
     pub tray: Vec<TrayIcon>,
     /// Ventanas que piden atención.
     pub flashing: Vec<HWND>,
+    /// Temas y distribuciones. Se actualizan al enseñarlos.
+    pub looks: Looks,
     pub config_error: Option<String>,
     /// Por qué no funciona el atajo del launcher.
     pub shortcut_error: Option<String>,
@@ -177,6 +183,7 @@ mod tests {
     fn state(pins: &[&str]) -> State {
         State {
             palette: Palette::new(Rgb::default(), false, 0.0),
+            style: Style::default(),
             time: String::new(),
             date: String::new(),
             desktops: Desktops {
@@ -192,6 +199,7 @@ mod tests {
             overlays: HashMap::new(),
             tray: Vec::new(),
             flashing: Vec::new(),
+            looks: Vec::new(),
             config_error: None,
             shortcut_error: None,
         }

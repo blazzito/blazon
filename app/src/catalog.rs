@@ -10,11 +10,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use blazon_config::Setting;
 use blazon_core::{
     calc,
     search::{Target, sort_key},
 };
-use blazon_win::{apps, session::SessionAction};
+use blazon_win::{apps, session::SessionAction, usage};
 use windows::{
     Win32::{
         Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL},
@@ -23,7 +24,11 @@ use windows::{
     core::PCWSTR,
 };
 
-use crate::events::{self, Source};
+use crate::{
+    events::{self, Source},
+    habits::{self, Habits, Known, Reason},
+    panel::Looks,
+};
 
 const HISTORY_FILE: &str = "history";
 /// Windows no avisa de las instalaciones: al abrir el launcher se mira otra
@@ -37,7 +42,8 @@ pub enum Choice {
     Run(String),
     Copy(String),
     Session(SessionAction),
-    Theme(String),
+    /// Un ajuste y su nuevo valor.
+    Set(Setting, String),
     ToggleMute,
     StartMenu,
     EditConfig,
@@ -51,6 +57,8 @@ pub struct Found {
     /// Sin símbolo, se usa el icono de la aplicación.
     pub symbol: Option<char>,
     pub choice: Choice,
+    /// Instalada hace poco y aún sin abrir.
+    pub new: bool,
 }
 
 impl Choice {
@@ -82,6 +90,7 @@ impl Entry {
                 hint,
                 symbol,
                 choice,
+                new: false,
             },
         }
     }
@@ -108,6 +117,8 @@ pub struct Catalog {
     apps: Vec<Entry>,
     commands: Vec<Entry>,
     history: History,
+    habits: Habits,
+    known: Known,
     sender: Sender<Apps>,
     results: Receiver<Apps>,
     requested: Instant,
@@ -120,6 +131,8 @@ impl Catalog {
             apps: Vec::new(),
             commands: Vec::new(),
             history: History::load(),
+            habits: Habits::default(),
+            known: Known::load(),
             sender,
             results,
             requested: Instant::now(),
@@ -129,12 +142,13 @@ impl Catalog {
     }
 
     /// Se llama al abrir el launcher.
-    pub fn update(&mut self, themes: Vec<String>, own: &BTreeMap<String, String>) {
+    pub fn update(&mut self, looks: Looks, own: &BTreeMap<String, String>) {
         if self.requested.elapsed() > REFRESH {
             self.requested = Instant::now();
             self.request();
         }
-        self.commands = commands(themes, own);
+        self.habits = Habits::new(usage::read());
+        self.commands = commands(looks, own);
     }
 
     /// Recoge la lista de aplicaciones, pedida a otro hilo.
@@ -142,6 +156,9 @@ impl Catalog {
         let Some(mut apps) = self.results.try_iter().last() else {
             return false;
         };
+        if self.known.update(&apps, now()) {
+            self.known.save();
+        }
         apps.sort_by_cached_key(|(name, _)| sort_key(name));
         self.apps = apps
             .into_iter()
@@ -150,23 +167,54 @@ impl Catalog {
         true
     }
 
-    /// De mejor a peor. Sin nada escrito, todas las aplicaciones.
+    /// Sin nada escrito: lo que se sugiere y, después, todas las demás.
+    fn everything(&self) -> Vec<Found> {
+        let now = now();
+        let apps: Vec<&str> = self.apps.iter().map(|entry| key(&entry.found)).collect();
+        let own = |app: &str| self.history.weight(app, now) as f32 / 10.0;
+        let suggested = habits::suggest(&apps, &self.habits, &self.known, own, now);
+        let top = suggested.iter().map(|&(at, reason)| Found {
+            hint: match reason {
+                Reason::New => "Nuevo",
+                Reason::Usual => "Habitual",
+                Reason::Recent => "Reciente",
+            },
+            ..self.found(&self.apps[at], now)
+        });
+        let rest = (0..self.apps.len())
+            .filter(|at| !suggested.iter().any(|(other, _)| other == at))
+            .map(|at| self.found(&self.apps[at], now));
+        top.chain(rest).collect()
+    }
+
+    /// Con la marca de nuevo, si lo es.
+    fn found(&self, entry: &Entry, now: u64) -> Found {
+        let found = entry.found.clone();
+        let app = key(&found);
+        let new = self.known.is_new(app, self.habits.last(app), now);
+        Found {
+            new,
+            hint: if new { "Nuevo" } else { found.hint },
+            ..found
+        }
+    }
+
+    /// De mejor a peor.
     pub fn search(&self, query: &str) -> Vec<Found> {
         let query = query.trim();
+        if query.is_empty() {
+            return self.everything();
+        }
         let now = now();
-        let commands = self.commands.iter().filter(|_| !query.is_empty());
         let mut scored: Vec<(i32, &Entry)> = self
             .apps
             .iter()
-            .chain(commands)
+            .chain(&self.commands)
             .filter_map(|entry| {
-                let habit = self.history.weight(&entry.found, now);
-                let score = if query.is_empty() {
-                    0
-                } else {
-                    entry.score(query)?
-                };
-                Some((score + habit, entry))
+                let app = key(&entry.found);
+                let habit =
+                    self.history.weight(app, now) + self.habits.weight(app, now).min(8.0) as i32;
+                Some((entry.score(query)? + habit, entry))
             })
             .collect();
         scored.sort_by_key(|(score, _)| Reverse(*score));
@@ -177,9 +225,10 @@ impl Catalog {
                 hint: "Intro para copiar",
                 symbol: Some('\u{E8EF}'),
                 choice: Choice::Copy(text),
+                new: false,
             }
         });
-        let rest = scored.into_iter().map(|(_, entry)| entry.found.clone());
+        let rest = scored.into_iter().map(|(_, entry)| self.found(entry, now));
         result.into_iter().chain(rest).collect()
     }
 
@@ -209,7 +258,7 @@ impl Catalog {
     }
 }
 
-fn commands(themes: Vec<String>, own: &BTreeMap<String, String>) -> Vec<Entry> {
+fn commands(looks: Looks, own: &BTreeMap<String, String>) -> Vec<Entry> {
     use SessionAction::{Lock, Restart, ShutDown, SignOut, Sleep};
     let session = |name, aliases, symbol, action| {
         Entry::command(name, aliases, symbol, Choice::Session(action))
@@ -245,10 +294,17 @@ fn commands(themes: Vec<String>, own: &BTreeMap<String, String>) -> Vec<Entry> {
             Choice::Quit,
         ),
     ];
-    all.extend(themes.into_iter().map(|theme| {
-        let name = format!("Tema {theme}");
-        Entry::command(&name, "theme", '\u{E790}', Choice::Theme(theme))
-    }));
+    for (setting, options) in looks {
+        let (what, aliases, symbol) = match setting {
+            Setting::Theme => ("Tema", "theme", '\u{E790}'),
+            Setting::Layout => ("Distribución", "layout", '\u{E80A}'),
+            Setting::Position => ("Barra", "posición", '\u{E7C2}'),
+        };
+        all.extend(options.into_iter().map(|(label, value, _)| {
+            let name = format!("{what}: {label}");
+            Entry::command(&name, aliases, symbol, Choice::Set(setting, value))
+        }));
+    }
     all.extend(own.iter().map(|(name, line)| {
         let choice = Choice::Run(line.clone());
         Entry::new(name.clone(), "Comando", Some('\u{E756}'), choice)
@@ -279,9 +335,9 @@ impl History {
         }
     }
 
-    fn weight(&self, found: &Found, now: u64) -> i32 {
+    fn weight(&self, key: &str, now: u64) -> i32 {
         const DAY: u64 = 24 * 60 * 60;
-        let Some(&(times, last)) = self.uses.get(key(found)) else {
+        let Some(&(times, last)) = self.uses.get(key) else {
             return 0;
         };
         let recent = match now.saturating_sub(last) {
@@ -343,8 +399,13 @@ mod tests {
         sender.send(apps.collect()).unwrap();
         let mut catalog = Catalog {
             apps: Vec::new(),
-            commands: commands(vec!["dock".into()], &BTreeMap::new()),
+            commands: commands(
+                vec![(Setting::Layout, vec![("Dock".into(), "dock".into(), false)])],
+                &BTreeMap::new(),
+            ),
             history: History::default(),
+            habits: Habits::default(),
+            known: Known::default(),
             sender,
             results,
             requested: Instant::now(),
@@ -383,7 +444,7 @@ mod tests {
         let catalog = catalog(&["Bloqueador"]);
         assert_eq!(names(&catalog, "shutdown"), ["Apagar"]);
         assert_eq!(names(&catalog, "bloque")[0], "Bloqueador");
-        assert_eq!(names(&catalog, "tema dock"), ["Tema dock"]);
+        assert_eq!(names(&catalog, "distribución dock"), ["Distribución: Dock"]);
     }
 
     #[test]

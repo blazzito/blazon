@@ -18,6 +18,8 @@ pub struct Palette {
     pub text: Rgb,
     pub accent: Rgb,
     pub attention: Rgb,
+    /// Cuánto se separan los tonos de unas secciones y otras, de 0 a 1.
+    pub variety: f32,
 }
 
 impl Palette {
@@ -25,7 +27,7 @@ impl Palette {
     /// la parte de la rueda de color que se avanza.
     pub fn tone(&self, turn: f32) -> Rgb {
         let Lch { l, c, h } = self.accent.lch();
-        let h = h + turn * TAU;
+        let h = h + turn * self.variety * TAU;
         Lch { l, c, h }.rgb()
     }
 
@@ -157,6 +159,7 @@ impl Palette {
                 text: shade(0.24, tint * 0.7, seed.h),
                 accent: shade(0.52, strength, seed.h),
                 attention: shade(0.58, 0.15, ORANGE),
+                variety: 1.0,
             }
         } else {
             Self {
@@ -164,6 +167,7 @@ impl Palette {
                 text: shade(0.95, tint * 0.3, seed.h),
                 accent: shade(0.78, strength, seed.h),
                 attention: shade(0.80, 0.14, ORANGE),
+                variety: 1.0,
             }
         }
     }

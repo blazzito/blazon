@@ -4,7 +4,6 @@
 edge = "top"
 mode = "docked"
 size = 32
-opacity = 0.6
 start = ["launcher", "workspaces"]
 center = ["clock"]
 end = ["tray", "network", "volume", "session"]
@@ -15,7 +14,6 @@ mode = "island"
 visibility = "autohide"
 size = 60
 radius = 20
-opacity = 0.6
 start = []
 center = ["tasks"]
 end = []

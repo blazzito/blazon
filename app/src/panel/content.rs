@@ -2,7 +2,7 @@
 
 use std::array;
 
-use blazon_config::WidgetKind;
+use blazon_config::{Setting, WidgetKind};
 use blazon_core::calendar::Date;
 use blazon_win::{
     media::{Media, MediaCommand},
@@ -26,7 +26,12 @@ pub enum Kind {
     Tray,
     /// Añadir y mover widgets; lo demás se hace sobre ellos.
     Widgets,
+    /// Tema, distribución y posición.
+    Looks,
 }
+
+/// Cada ajuste con sus valores: nombre, valor y si es el actual.
+pub type Looks = Vec<(Setting, Vec<(String, String, bool)>)>;
 
 /// Datos de un panel abierto. Cada uno usa solo los suyos.
 #[derive(Default)]
@@ -41,6 +46,7 @@ pub struct Data {
     /// Meses que se ha alejado del actual.
     pub month: i32,
     pub tray: Vec<TrayIcon>,
+    pub looks: Looks,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +87,19 @@ pub enum Row {
         time: String,
         date: String,
     },
+    // Diseños para widgets.
+    Digits {
+        time: String,
+        date: String,
+    },
+    Dial {
+        time: String,
+        date: String,
+        minute: u32,
+    },
+    Arcs(Vec<Gauge>),
+    Rings(Vec<Gauge>),
+    Cover(Media),
     /// Texto de una nota.
     Memo {
         text: String,
@@ -90,6 +109,13 @@ pub enum Row {
         caret: Option<u32>,
         selected: bool,
     },
+}
+
+/// Un tanto por ciento con su nombre.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gauge {
+    pub name: &'static str,
+    pub percent: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,6 +157,8 @@ pub enum Command {
     Open(&'static str),
     Notifications,
     AddWidget(WidgetKind),
+    /// Un ajuste y su nuevo valor.
+    Choose(Setting, String),
     /// Cierra el panel.
     Done,
 }
@@ -142,6 +170,7 @@ pub fn cards(kind: Kind, data: &Data) -> Vec<Card> {
         Kind::Calendar => calendar(data),
         Kind::Tray => tray(data),
         Kind::Widgets => widgets(),
+        Kind::Looks => looks(data),
     }
 }
 
@@ -184,6 +213,7 @@ fn widgets() -> Vec<Card> {
             vec![
                 Row::Note("Arrástralos para moverlos"),
                 Row::Note("La rueda cambia su tamaño"),
+                Row::Note("El clic derecho cambia su diseño"),
                 Row::Choice {
                     symbol: '\u{E73E}',
                     name: "Listo".into(),
@@ -194,6 +224,25 @@ fn widgets() -> Vec<Card> {
             ],
         ),
     ]
+}
+
+fn looks(data: &Data) -> Vec<Card> {
+    let cards = data.looks.iter().map(|(setting, options)| {
+        let (title, symbol, turn) = match setting {
+            Setting::Theme => ("Tema", '\u{E790}', 0.0),
+            Setting::Layout => ("Distribución", '\u{E80A}', 0.4),
+            Setting::Position => ("Posición de la barra", '\u{E7C2}', 0.15),
+        };
+        let rows = options.iter().map(|(name, value, current)| Row::Choice {
+            symbol: if *current { '\u{E73E}' } else { symbol },
+            name: name.clone(),
+            detail: "",
+            active: *current,
+            command: Some(Command::Choose(*setting, value.clone())),
+        });
+        card(title, turn, rows.collect())
+    });
+    cards.collect()
 }
 
 fn sound(data: &Data) -> Vec<Card> {
@@ -343,9 +392,21 @@ pub fn month(away: i32) -> Card {
     card("", 0.0, vec![Row::Month(Box::new(month))])
 }
 
+fn part(used: u64, total: u64) -> u32 {
+    (used * 100 / total.max(1)) as u32
+}
+
+pub fn gauges(usage: Usage) -> Vec<Gauge> {
+    let gauge = |name, percent| Gauge { name, percent };
+    vec![
+        gauge("Procesador", usage.cpu),
+        gauge("Memoria", part(usage.memory_used, usage.memory_total)),
+        gauge("Disco C:", part(usage.disk_used, usage.disk_total)),
+    ]
+}
+
 pub fn system(usage: Usage) -> Card {
     let gigabytes = |bytes: u64| format!("{:.1}", bytes as f64 / f64::from(1 << 30));
-    let part = |used: u64, total: u64| (used * 100 / total.max(1)) as u32;
     card(
         "Sistema",
         0.4,

@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::PathBuf, thread};
 
 use anyhow::Result;
 use blazon_config::{
-    CONFIG_FILE, Config, EdgeName, Position, WidgetKind, choose_position, choose_theme, load_pins,
+    CONFIG_FILE, Config, EdgeName, Position, Setting, WidgetKind, choose, layouts, load_pins,
     save_pins, themes,
 };
 use blazon_core::{Edge, Rect, until_next_minute};
@@ -30,7 +30,7 @@ use windows::Win32::{
 };
 
 use crate::{
-    bar::Bar,
+    bar::{Bar, Place},
     blur::Blur,
     catalog::{Catalog, Choice, Found},
     clock,
@@ -44,7 +44,7 @@ use crate::{
     log,
     menu::{self, Entry},
     modules::Action,
-    panel::{self, Anchor, Kind, Panel, Target},
+    panel::{self, Anchor, Kind, Looks, Panel, Target},
     render::Gpu,
     state::State,
     theme::Theme,
@@ -98,7 +98,7 @@ impl Shell {
             Err(error) => {
                 let error = format!("{CONFIG_FILE}: {error}");
                 log(&error);
-                (Config::default(), Some(error))
+                (Config::included(), Some(error))
             }
         };
         let mut tasks = Tasks::default();
@@ -111,6 +111,7 @@ impl Shell {
         let mut theme = Theme::new();
         let mut state = State {
             palette: theme.palette(&config.colors),
+            style: config.style.clone(),
             time: String::new(),
             date: String::new(),
             desktops: desktops::read(),
@@ -123,6 +124,7 @@ impl Shell {
             overlays: HashMap::new(),
             tray: Vec::new(),
             flashing: Vec::new(),
+            looks: Vec::new(),
             config_error,
             shortcut_error: None,
         };
@@ -140,7 +142,7 @@ impl Shell {
             corners: Vec::new(),
             widgets: Widgets::new(&folder),
             widgets_changed: true,
-            gpu: Gpu::new(&config.style.font)?,
+            gpu: Gpu::new(&config.style)?,
             blur: None,
             theme,
             catalog: Catalog::new(),
@@ -489,6 +491,9 @@ impl Shell {
     }
 
     fn show_panel(&mut self, kind: Kind, anchor: Anchor) -> Result<()> {
+        if kind == Kind::Looks {
+            self.state.looks = self.looks();
+        }
         self.panel = Some(Panel::open(
             &self.gpu,
             self.blur.as_ref(),
@@ -499,6 +504,38 @@ impl Shell {
             &self.state,
         )?);
         Ok(())
+    }
+
+    /// Lo que se puede elegir y lo que está puesto.
+    fn looks(&self) -> Looks {
+        let options = |names: Vec<String>, current: &str| {
+            let option = |name: String| (shown(&name), name.clone(), name == current);
+            names.into_iter().map(option).collect()
+        };
+        let position = self.config.position;
+        let side = |label: &str, value: &str, it: Position| {
+            (label.to_owned(), value.to_owned(), it == position)
+        };
+        vec![
+            (
+                Setting::Theme,
+                options(themes(&self.folder), &self.config.theme),
+            ),
+            (
+                Setting::Layout,
+                options(layouts(&self.folder), &self.config.layout),
+            ),
+            (
+                Setting::Position,
+                vec![
+                    side("Arriba", "top", Position::Edge(EdgeName::Top)),
+                    side("Abajo", "bottom", Position::Edge(EdgeName::Bottom)),
+                    side("Izquierda", "left", Position::Edge(EdgeName::Left)),
+                    side("Derecha", "right", Position::Edge(EdgeName::Right)),
+                    side("La de la distribución", "auto", Position::Auto),
+                ],
+            ),
+        ]
     }
 
     fn close_panel(&mut self) -> Result<()> {
@@ -568,6 +605,7 @@ impl Shell {
                 keys::notifications();
             }
             panel::Command::Done => self.close_panel()?,
+            panel::Command::Choose(setting, value) => self.choose(setting, &value),
             panel::Command::AddWidget(kind) => self.add_widget(kind)?,
             other => {
                 if let Some(panel) = &mut self.panel {
@@ -627,14 +665,24 @@ impl Shell {
                 } else {
                     "Quitar"
                 };
-                let entries = vec![
-                    Entry::Command("Mover y añadir widgets".into(), false),
+                #[derive(Clone, Copy)]
+                enum Choice {
+                    Edit,
+                    Design,
+                    Remove,
+                }
+                let mut entries = vec![
+                    Entry::Command("Mover y añadir widgets".into(), Choice::Edit),
                     Entry::Separator,
-                    Entry::Command(remove.into(), true),
+                    Entry::Command(remove.into(), Choice::Remove),
                 ];
+                if self.widgets.has_designs(hwnd) {
+                    entries.insert(1, Entry::Command("Otro diseño".into(), Choice::Design));
+                }
                 match menu::show(hwnd, entries) {
-                    Some(true) => self.widgets.remove(hwnd),
-                    Some(false) => {
+                    Some(Choice::Remove) => self.widgets.remove(hwnd),
+                    Some(Choice::Design) => self.widgets.change_design(hwnd),
+                    Some(Choice::Edit) => {
                         if let Some((monitor, rect)) = self.widgets.place_of(hwnd) {
                             self.edit_widgets(beside(monitor, rect))?;
                         }
@@ -642,7 +690,8 @@ impl Shell {
                     None => {}
                 }
             }
-            Button::Middle | Button::Right => {}
+            Button::Right => self.widgets.change_design(hwnd),
+            Button::Middle => {}
         }
         Ok(())
     }
@@ -686,7 +735,7 @@ impl Shell {
         let monitor = self.monitors.iter().find(|monitor| wanted(monitor));
         if let Some(&monitor) = monitor.or(self.monitors.first()) {
             self.catalog
-                .update(themes(&self.folder), &self.config.launcher.commands);
+                .update(self.looks(), &self.config.launcher.commands);
             self.launcher = Some(Launcher::open(
                 &self.gpu,
                 self.blur.as_ref(),
@@ -737,7 +786,7 @@ impl Shell {
                 }
             }
             Choice::Session(action) => end_session(action),
-            Choice::Theme(name) => self.set_theme(&name),
+            Choice::Set(setting, value) => self.choose(setting, &value),
             Choice::ToggleMute => {
                 if let Some(volume) = &self.volume {
                     volume.toggle_mute();
@@ -920,44 +969,15 @@ impl Shell {
 
     fn bar_menu(&mut self, bar: HWND) -> Result<()> {
         enum Choice {
-            Theme(String),
-            Position(&'static str),
+            Looks,
             Widgets,
             Edit,
             Startup,
             TaskManager,
             Quit,
         }
-        let mut entries = vec![Entry::Title("Tema".into())];
-        entries.extend(themes(&self.folder).into_iter().map(|name| {
-            let choice = Choice::Theme(name.clone());
-            if name == self.config.theme {
-                Entry::Checked(name, choice)
-            } else {
-                Entry::Command(name, choice)
-            }
-        }));
-        entries.push(Entry::Separator);
-        entries.push(Entry::Title("Posición de la barra".into()));
-        let position = self.config.position;
-        entries.extend(
-            [
-                ("Arriba", "top", Position::Edge(EdgeName::Top)),
-                ("Abajo", "bottom", Position::Edge(EdgeName::Bottom)),
-                ("Izquierda", "left", Position::Edge(EdgeName::Left)),
-                ("Derecha", "right", Position::Edge(EdgeName::Right)),
-                ("La del tema", "auto", Position::Auto),
-            ]
-            .map(|(label, name, value)| {
-                if value == position {
-                    Entry::Checked(label.into(), Choice::Position(name))
-                } else {
-                    Entry::Command(label.into(), Choice::Position(name))
-                }
-            }),
-        );
-        entries.extend([
-            Entry::Separator,
+        let mut entries = vec![
+            Entry::Command("Tema y distribución".into(), Choice::Looks),
             Entry::Command("Widgets del escritorio".into(), Choice::Widgets),
             Entry::Command("Editar configuración".into(), Choice::Edit),
             if startup::is_enabled() {
@@ -968,16 +988,16 @@ impl Shell {
             Entry::Command("Administrador de tareas".into(), Choice::TaskManager),
             Entry::Separator,
             Entry::Command("Salir de Blazon".into(), Choice::Quit),
-        ]);
+        ];
         if let Some(warning) = self.state.warning() {
             entries.insert(0, Entry::Separator);
             entries.insert(0, Entry::Command(shorten(warning), Choice::Edit));
         }
         match menu::show(bar, entries) {
-            Some(Choice::Theme(name)) => self.set_theme(&name),
-            Some(Choice::Position(name)) => {
-                if let Err(error) = choose_position(&self.folder, name) {
-                    log(&format!("no se pudo mover la barra: {error}"));
+            Some(Choice::Looks) => {
+                let bar = self.bars.iter().find(|open| open.hwnd() == bar);
+                if let Some(anchor) = bar.map(Bar::anchor_at_pointer) {
+                    self.show_panel(Kind::Looks, anchor)?;
                 }
             }
             Some(Choice::Widgets) => {
@@ -1000,10 +1020,10 @@ impl Shell {
         Ok(())
     }
 
-    fn set_theme(&self, name: &str) {
+    fn choose(&self, setting: Setting, value: &str) {
         // Al guardarse el archivo, el vigilante aplica el cambio.
-        if let Err(error) = choose_theme(&self.folder, name) {
-            log(&format!("no se pudo cambiar el tema: {error}"));
+        if let Err(error) = choose(&self.folder, setting, value) {
+            log(&format!("no se pudo cambiar {setting:?}: {error}"));
         }
     }
 
@@ -1078,15 +1098,25 @@ impl Shell {
                 self.state.config_error = None;
                 if config != self.config {
                     self.close_launcher();
+                    // Al elegir un tema se suele mirar otro: sigue abierto.
+                    let choosing = self
+                        .panel
+                        .as_ref()
+                        .filter(|panel| panel.kind() == Kind::Looks)
+                        .map(Panel::anchor);
                     self.close_panel()?;
                     self.config = config;
                     self.update_hotkeys();
-                    self.gpu.set_font(&self.config.style.font);
+                    self.gpu.set_fonts(&self.config.style);
+                    self.state.style = self.config.style.clone();
                     self.update_clock();
                     self.update_palette()?;
                     self.apply_config()?;
                     if self.tray.is_some() != self.replaces_taskbar() {
                         self.take_tray();
+                    }
+                    if let Some(anchor) = choosing {
+                        self.show_panel(Kind::Looks, anchor)?;
                     }
                 }
             }
@@ -1157,8 +1187,11 @@ impl Shell {
                     self.blur.as_ref(),
                     self.instance,
                     config.clone(),
-                    edge,
-                    monitor,
+                    Place {
+                        edge,
+                        framed: self.config.corners > 0,
+                        monitor,
+                    },
                     &self.state,
                 )?;
                 let covered = self.state.is_covered(monitor.handle);
@@ -1193,7 +1226,7 @@ impl Shell {
                 monitor.handle,
                 free_area(&self.bars, monitor),
                 radius,
-                bar.opacity(),
+                bar.opacity(&self.state.style),
             )?;
             corners.draw(&self.gpu, &self.state)?;
             corners.set_covered(self.state.is_covered(monitor.handle))?;
@@ -1226,7 +1259,7 @@ impl Shell {
         self.widgets.clear();
         self.bars.clear();
         self.corners.clear();
-        self.gpu = Gpu::new(&self.config.style.font)?;
+        self.gpu = Gpu::new(&self.config.style)?;
         self.rebuild()
     }
 }
@@ -1253,6 +1286,26 @@ const fn panel_of(action: &Action) -> Option<Kind> {
         Action::Tray => Some(Kind::Tray),
         _ => None,
     }
+}
+
+/// Nombre de un tema o una distribución. Los del usuario se llaman como su
+/// archivo.
+fn shown(name: &str) -> String {
+    let known = match name {
+        "floating" => "Flotante",
+        "island" => "Isla",
+        "frame" => "Marco",
+        "classic" => "Clásica",
+        "minimal" => "Mínima",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.into();
+    }
+    let mut letters = name.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 /// El programa abre su menú o su ventana, que se quedan con el foco.

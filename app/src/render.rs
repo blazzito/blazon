@@ -9,10 +9,13 @@
 //! absoluto. Mover y mezclar las superficies lo sigue haciendo la GPU, desde
 //! el compositor.
 
+mod light;
+
 use std::{cell::RefCell, collections::HashMap};
 
 use anyhow::{Context, Result};
-use blazon_core::{Rect, color::Rgb};
+use blazon_config::Style;
+use blazon_core::{Rect, color::Rgb, tilt::Tilt};
 use blazon_win::apps;
 use windows::{
     Win32::{
@@ -53,7 +56,9 @@ use windows::{
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, w},
 };
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
+
+pub use light::{Arc, Light};
 
 use crate::icons::{Icons, Lookup};
 
@@ -77,6 +82,16 @@ pub enum Font {
     Time,
     /// Texto de varias líneas, que empieza arriba.
     Note,
+    // Con la letra de los números grandes.
+    /// Hora de un widget sin caja.
+    Banner,
+    /// Hora dentro de un anillo.
+    Dial,
+    /// Número dentro de un indicador.
+    Reading,
+    // Centrados, con puntos suspensivos si no caben.
+    Name,
+    Caption,
 }
 
 impl Font {
@@ -93,12 +108,17 @@ impl Font {
             Self::Huge => 30.0,
             Self::Time => 56.0,
             Self::Note => 14.0,
+            Self::Banner => 104.0,
+            Self::Dial => 46.0,
+            Self::Reading => 24.0,
+            Self::Name => 16.0,
+            Self::Caption => 12.0,
         }
     }
 
     const fn weight(self) -> DWRITE_FONT_WEIGHT {
         match self {
-            Self::Strong | Self::Badge | Self::Huge | Self::Heading | Self::Number => {
+            Self::Strong | Self::Badge | Self::Huge | Self::Heading | Self::Number | Self::Name => {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD
             }
             _ => DWRITE_FONT_WEIGHT_NORMAL,
@@ -111,6 +131,13 @@ impl Font {
             Self::Input | Self::Row | Self::Hint | Self::Heading | Self::Number
         )
     }
+
+    const fn is_display(self) -> bool {
+        matches!(
+            self,
+            Self::Time | Self::Huge | Self::Banner | Self::Dial | Self::Reading
+        )
+    }
 }
 
 pub struct Gpu {
@@ -118,6 +145,8 @@ pub struct Gpu {
     write: IDWriteFactory,
     /// Familia del texto; los símbolos usan siempre la de Windows.
     font: HSTRING,
+    /// Familia y grosor de los números grandes.
+    display: (HSTRING, DWRITE_FONT_WEIGHT),
     formats: RefCell<HashMap<(Font, u32), IDWriteTextFormat>>,
     icons: Icons,
 }
@@ -137,7 +166,7 @@ pub struct Painter<'a> {
 }
 
 impl Gpu {
-    pub fn new(font: &str) -> Result<Self> {
+    pub fn new(style: &Style) -> Result<Self> {
         // SAFETY: Creación estándar de dispositivos; los punteros de salida
         // apuntan a variables locales vivas.
         unsafe {
@@ -160,7 +189,8 @@ impl Gpu {
             Ok(Self {
                 composition: DCompositionCreateDevice2(&d2d)?,
                 write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
-                font: font.into(),
+                font: style.font.as_str().into(),
+                display: display(style),
                 formats: RefCell::default(),
                 icons: Icons::new(),
             })
@@ -233,11 +263,46 @@ impl Gpu {
         }
     }
 
-    pub fn set_font(&mut self, font: &str) {
-        if self.font.to_string_lossy() != font {
-            self.font = font.into();
-            self.formats.borrow_mut().clear();
+    pub fn set_fonts(&mut self, style: &Style) {
+        self.font = style.font.as_str().into();
+        self.display = display(style);
+        self.formats.borrow_mut().clear();
+    }
+
+    /// Gira lo que se ve de `canvas` y, si se pide, lo enciende parpadeando un
+    /// momento. Lo hace el compositor, sin volver a dibujar.
+    pub fn pose(&self, canvas: &Canvas, tilt: Option<Tilt>, switch_on: bool) -> Result<()> {
+        // Segundo y opacidad de cada paso.
+        const FLICKER: [(f64, f32); 7] = [
+            (0.0, 0.0),
+            (0.06, 0.7),
+            (0.11, 0.15),
+            (0.17, 0.9),
+            (0.22, 0.35),
+            (0.30, 0.8),
+            (0.45, 1.0),
+        ];
+        // SAFETY: Todos los objetos son de este dispositivo.
+        unsafe {
+            let effect = self.composition.CreateEffectGroup()?;
+            if let Some(tilt) = tilt {
+                let transform = self.composition.CreateMatrixTransform3D()?;
+                transform.SetMatrix(&matrix(tilt.matrix()))?;
+                effect.SetTransform3D(&transform)?;
+            }
+            if switch_on {
+                let animation = self.composition.CreateAnimation()?;
+                for pair in FLICKER.windows(2) {
+                    let [(start, from), (end, to)] = [pair[0], pair[1]];
+                    let slope = (to - from) / (end - start) as f32;
+                    animation.AddCubic(start, from, slope, 0.0, 0.0)?;
+                }
+                animation.End(FLICKER[FLICKER.len() - 1].0, 1.0)?;
+                effect.SetOpacity(&animation)?;
+            }
+            canvas.visual.SetEffect(&effect)?;
         }
+        Ok(())
     }
 
     /// Recoge los iconos que han terminado de cargar.
@@ -352,19 +417,21 @@ impl Gpu {
         }
         // SAFETY: Las cadenas viven durante la llamada.
         let format = unsafe {
+            let (family, weight) = match font {
+                Font::Symbols => (w!("Segoe Fluent Icons"), font.weight()),
+                _ if font.is_display() => (PCWSTR(self.display.0.as_ptr()), self.display.1),
+                _ => (PCWSTR(self.font.as_ptr()), font.weight()),
+            };
             let format = self.write.CreateTextFormat(
-                match font {
-                    Font::Symbols => w!("Segoe Fluent Icons"),
-                    _ => PCWSTR(self.font.as_ptr()),
-                },
+                family,
                 None,
-                font.weight(),
+                weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 font.size() * scale,
                 w!(""),
             )?;
-            if font.is_leading() {
+            if font.is_leading() || matches!(font, Font::Name | Font::Caption) {
                 // Lo que no cabe acaba en puntos suspensivos.
                 let sign = self.write.CreateEllipsisTrimmingSign(&format)?;
                 let trimming = DWRITE_TRIMMING {
@@ -372,7 +439,8 @@ impl Gpu {
                     ..Default::default()
                 };
                 format.SetTrimming(&trimming, &sign)?;
-            } else if font != Font::Note {
+            }
+            if !font.is_leading() && font != Font::Note {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
             if font != Font::Note {
@@ -387,6 +455,11 @@ impl Gpu {
 }
 
 impl Painter<'_> {
+    /// De píxeles lógicos a físicos.
+    pub fn px(&self, logical: i32) -> i32 {
+        (logical as f32 * self.scale).round() as i32
+    }
+
     pub fn fill(&self, area: Rect, radius: f32, color: Rgb, opacity: f32) -> Result<()> {
         let brush = self.brush(color, opacity)?;
         let shape = D2D1_ROUNDED_RECT {
@@ -542,7 +615,8 @@ impl Painter<'_> {
     }
 
     /// `fallback` es el color del símbolo que se usa si no tiene icono.
-    pub fn icon(&self, app: &str, area: Rect, fallback: Rgb) -> Result<()> {
+    /// Con `tint`, del color dado.
+    pub fn icon(&self, app: &str, area: Rect, fallback: Rgb, tint: Option<Rgb>) -> Result<()> {
         let icon = match self
             .gpu
             .icons
@@ -553,6 +627,9 @@ impl Painter<'_> {
             // Símbolo genérico de aplicación.
             Lookup::Missing => return self.glyph('\u{ECAA}', area, fallback),
         };
+        if tint.is_some() {
+            return self.shaped(&icon, area, 0.0, tint);
+        }
         self.bitmap(&icon, area);
         Ok(())
     }
@@ -643,6 +720,35 @@ impl Drop for Canvas {
         unsafe {
             let _ = self.target.SetRoot(None);
         }
+    }
+}
+
+fn display(style: &Style) -> (HSTRING, DWRITE_FONT_WEIGHT) {
+    (
+        style.display.as_str().into(),
+        DWRITE_FONT_WEIGHT(style.display_weight),
+    )
+}
+
+const fn matrix(rows: [[f32; 4]; 4]) -> Matrix4x4 {
+    let [a, b, c, d] = rows;
+    Matrix4x4 {
+        M11: a[0],
+        M12: a[1],
+        M13: a[2],
+        M14: a[3],
+        M21: b[0],
+        M22: b[1],
+        M23: b[2],
+        M24: b[3],
+        M31: c[0],
+        M32: c[1],
+        M33: c[2],
+        M34: c[3],
+        M41: d[0],
+        M42: d[1],
+        M43: d[2],
+        M44: d[3],
     }
 }
 

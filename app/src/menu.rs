@@ -5,7 +5,7 @@ use windows::{
         Foundation::{HWND, POINT},
         UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, HMENU,
-            MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NOANIMATION,
+            MF_CHECKED, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NOANIMATION,
             TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
         },
     },
@@ -16,8 +16,6 @@ pub enum Entry<T> {
     Command(String, T),
     /// Como una orden, con marca de "este es el actual".
     Checked(String, T),
-    /// Encabeza las filas que siguen; no se puede elegir.
-    Title(String),
     Separator,
 }
 
@@ -67,7 +65,6 @@ unsafe fn fill<T>(menu: HMENU, entries: Vec<Entry<T>>, values: &mut Vec<T>) {
                 values.push(value);
                 (MF_STRING | MF_CHECKED, text, values.len())
             }
-            Entry::Title(text) => (MF_STRING | MF_GRAYED, text, 0),
             Entry::Separator => (MF_SEPARATOR, String::new(), 0),
         };
         // El ampersand marcaría una tecla de acceso.

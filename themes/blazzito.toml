@@ -1,0 +1,18 @@
+# Azul noche, limpio, con el acento del fondo de pantalla. Los widgets van sin
+# caja: letras grandes con una sombra suave para leerse sobre cualquier imagen.
+[style]
+display = "Segoe UI Variable Display"
+display_weight = 600
+bar_opacity = 0.72
+border = 0.35
+shadow = 0.75
+
+[colors]
+tint = 0.85
+variety = 0.3
+
+[widgets]
+frame = "none"
+clock = "digits"
+media = "cover"
+system = "arcs"

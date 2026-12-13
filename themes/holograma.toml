@@ -1,0 +1,31 @@
+# Luz proyectada: sin cajas, con brillo, líneas de escaneo y perspectiva.
+[colors]
+mode = "dark"
+background = "#03121a"
+text = "#d6f9ff"
+accent = "#3fe0ff"
+variety = 0.0
+
+[style]
+font = "Bahnschrift"
+display = "Bahnschrift"
+display_weight = 300
+bar_opacity = 0.45
+border = 0.9
+glow = 0.9
+scanlines = 0.45
+brackets = true
+segments = true
+tinted = true
+
+[launcher]
+opacity = 0.88
+radius = 2
+
+[widgets]
+frame = "projection"
+radius = 2
+tilt = 0.6
+clock = "ring"
+media = "cover"
+system = "arcs"

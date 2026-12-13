@@ -21,7 +21,7 @@ use windows::{
 use crate::{appearance, apps::Icon};
 
 /// Lado de la carátula, en píxeles.
-const COVER: u32 = 128;
+const COVER: u32 = 256;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Media {

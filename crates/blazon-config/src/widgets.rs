@@ -18,6 +18,67 @@ pub enum WidgetKind {
     System,
 }
 
+/// Las formas de dibujar un widget, que se recorren de una en una.
+pub trait Design: Copy + PartialEq + Sized + 'static {
+    const ALL: &'static [Self];
+
+    /// La que está `steps` más allá, dando la vuelta.
+    fn after(self, steps: usize) -> Self {
+        let at = Self::ALL.iter().position(|other| *other == self);
+        Self::ALL[(at.unwrap_or(0) + steps) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockDesign {
+    /// Números grandes.
+    Digits,
+    /// Un anillo que se llena con los minutos.
+    Ring,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaDesign {
+    Row,
+    /// La carátula grande, con los botones debajo.
+    Cover,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemDesign {
+    Bars,
+    Arcs,
+    /// Anillos uno dentro de otro.
+    Rings,
+}
+
+impl Design for ClockDesign {
+    const ALL: &'static [Self] = &[Self::Digits, Self::Ring];
+}
+
+impl Design for MediaDesign {
+    const ALL: &'static [Self] = &[Self::Row, Self::Cover];
+}
+
+impl Design for SystemDesign {
+    const ALL: &'static [Self] = &[Self::Bars, Self::Arcs, Self::Rings];
+}
+
+impl WidgetKind {
+    /// Cuántas formas de dibujarse tiene.
+    pub const fn designs(self) -> usize {
+        match self {
+            Self::Clock => ClockDesign::ALL.len(),
+            Self::Media => MediaDesign::ALL.len(),
+            Self::System => SystemDesign::ALL.len(),
+            Self::Note | Self::Calendar => 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Widget {
@@ -29,6 +90,9 @@ pub struct Widget {
     pub y: i32,
     #[serde(default = "one")]
     pub zoom: f32,
+    /// Cuántos diseños se aleja del que elige el tema.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub design: usize,
     /// Solo en las notas.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -36,6 +100,11 @@ pub struct Widget {
 
 const fn one() -> f32 {
     1.0
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "lo pide serde")]
+const fn is_zero(steps: &usize) -> bool {
+    *steps == 0
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -93,6 +162,7 @@ mod tests {
             x: 40,
             y: -8,
             zoom: 1.5,
+            design: 0,
             text: "uno \"dos\"\n\n\\tres ñ 🙂\n".into(),
         }];
         save_widgets(&folder, &widgets).unwrap();
