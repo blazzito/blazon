@@ -19,6 +19,7 @@ pub mod media;
 pub mod mixer;
 pub mod monitors;
 pub mod network;
+pub mod promoted;
 pub mod session;
 pub mod shell_items;
 pub mod signal;

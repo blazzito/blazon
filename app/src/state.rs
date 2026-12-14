@@ -28,6 +28,8 @@ pub struct State {
     pub opened: Vec<String>,
     /// Avisos de las aplicaciones de la Tienda, por AUMID.
     pub badges: HashMap<String, Badge>,
+    /// Notificaciones sin atender, por AUMID; la última que avisó, primero.
+    pub unread: Vec<(String, Vec<i64>)>,
     /// Dibujos que ponen las demás sobre el icono de una ventana.
     pub overlays: HashMap<isize, Arc<Icon>>,
     /// Iconos de la bandeja. Solo se ven en su panel.
@@ -170,7 +172,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use blazon_core::color::Rgb;
 
     use super::*;
@@ -187,7 +189,7 @@ mod tests {
         }
     }
 
-    fn state(pins: &[&str]) -> State {
+    pub fn state(pins: &[&str]) -> State {
         State {
             palette: Palette::new(Rgb::default(), false, 0.0),
             style: Style::default(),
@@ -204,6 +206,7 @@ mod tests {
             pins: pins.iter().map(|&pin| pin.into()).collect(),
             opened: Vec::new(),
             badges: HashMap::new(),
+            unread: Vec::new(),
             overlays: HashMap::new(),
             tray: Vec::new(),
             flashing: Vec::new(),

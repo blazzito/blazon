@@ -40,8 +40,9 @@ use windows::{
                 D3D11CreateDevice,
             },
             DirectComposition::{
-                DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface,
-                IDCompositionTarget, IDCompositionVisual2,
+                DCompositionCreateDevice2, IDCompositionAnimation, IDCompositionClip,
+                IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget,
+                IDCompositionVisual2,
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
@@ -325,6 +326,52 @@ impl Gpu {
             }
             canvas.visual.SetEffect(&effect)?;
         }
+        Ok(())
+    }
+
+    /// Deja ver `canvas` desde `from` hasta `to`, con las esquinas de abajo
+    /// redondas. Lo mueve el compositor, sin volver a dibujar.
+    pub fn reveal(
+        &self,
+        canvas: &Canvas,
+        from: Rect,
+        to: Rect,
+        (seconds, radius): (f64, f32),
+    ) -> Result<()> {
+        // Rápido al principio y suave al final: 1 - (1 - t)³.
+        let path = |from: i32, to: i32| -> Result<IDCompositionAnimation> {
+            let (way, time) = ((to - from) as f32, seconds as f32);
+            let linear = 3.0 * way / time;
+            let square = -3.0 * way / time.powi(2);
+            let cube = way / time.powi(3);
+            // SAFETY: Solo recibe valores.
+            unsafe {
+                let animation = self.composition.CreateAnimation()?;
+                animation.AddCubic(0.0, from as f32, linear, square, cube)?;
+                animation.End(seconds, to as f32)?;
+                Ok(animation)
+            }
+        };
+        // SAFETY: Todos los objetos son de este dispositivo.
+        unsafe {
+            let clip = self.composition.CreateRectangleClip()?;
+            clip.SetTop2(0.0)?;
+            clip.SetLeft(&path(from.left, to.left)?)?;
+            clip.SetRight(&path(from.right, to.right)?)?;
+            clip.SetBottom(&path(from.bottom, to.bottom)?)?;
+            clip.SetBottomLeftRadiusX2(radius)?;
+            clip.SetBottomLeftRadiusY2(radius)?;
+            clip.SetBottomRightRadiusX2(radius)?;
+            clip.SetBottomRightRadiusY2(radius)?;
+            canvas.visual.SetClip(&clip)?;
+        }
+        Ok(())
+    }
+
+    /// Se ve entero otra vez.
+    pub fn unveil(&self, canvas: &Canvas) -> Result<()> {
+        // SAFETY: Sin recorte no queda nada que deba seguir vivo.
+        unsafe { canvas.visual.SetClip(None::<&IDCompositionClip>)? };
         Ok(())
     }
 

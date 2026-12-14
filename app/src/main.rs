@@ -12,8 +12,10 @@ mod habits;
 mod icons;
 mod indicator;
 mod launcher;
+mod memo;
 mod menu;
 mod modules;
+mod notch;
 mod panel;
 mod render;
 mod settings;
@@ -54,6 +56,7 @@ pub const PANEL_CLASS: PCWSTR = w!("BlazonPanel");
 pub const WIDGET_CLASS: PCWSTR = w!("BlazonWidget");
 pub const SETTINGS_CLASS: PCWSTR = w!("BlazonSettings");
 pub const INDICATOR_CLASS: PCWSTR = w!("BlazonIndicator");
+pub const NOTCH_CLASS: PCWSTR = w!("BlazonNotch");
 pub const GROUP_CLASS: PCWSTR = w!("BlazonGroup");
 pub const CONTROLLER_CLASS: PCWSTR = w!("BlazonShell");
 
@@ -115,6 +118,7 @@ fn run_shell() -> Result<()> {
         register(instance, PANEL_CLASS, events::popup_proc)?;
         register(instance, WIDGET_CLASS, events::widget_proc)?;
         register(instance, GROUP_CLASS, events::widget_proc)?;
+        register(instance, NOTCH_CLASS, events::widget_proc)?;
         register(instance, SETTINGS_CLASS, events::settings_proc)?;
         register(instance, INDICATOR_CLASS, events::popup_proc)?;
         register(instance, CONTROLLER_CLASS, events::controller_proc)?;

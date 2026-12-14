@@ -2,20 +2,11 @@
 
 use anyhow::Result;
 use blazon_config::{Widget as Config, WidgetFrame, WidgetKind, WidgetStyle, clamp_zoom};
-use blazon_core::{Rect, color::Palette, input::TextInput, scale, tilt::Tilt};
-use blazon_win::{clipboard, desktop, monitors::Monitor};
+use blazon_core::{Rect, color::Palette, scale, tilt::Tilt};
+use blazon_win::{desktop, monitors::Monitor};
 use windows::{
     Graphics::SizeInt32,
-    Win32::{
-        Foundation::{HINSTANCE, HWND},
-        UI::{
-            Input::KeyboardAndMouse::{
-                VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_LEFT,
-                VK_RIGHT, VK_UP, VK_V, VK_X,
-            },
-            WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow},
-        },
-    },
+    Win32::Foundation::{HINSTANCE, HWND},
 };
 
 use super::{
@@ -26,6 +17,7 @@ use crate::{
     WIDGET_CLASS,
     blur::{Backdrop, Blur},
     events::Key,
+    memo::{self, Memo, Page},
     panel::{
         content::{self, Card, Command, Row},
         view::{self, Frame, HitAction, Layout},
@@ -42,8 +34,6 @@ const CLOSE: i32 = 24;
 const MEMO_MIN: i32 = 96;
 /// Cuánto más lejos queda el borde lejano de un widget muy girado.
 const DEPTH: f32 = 0.42;
-/// Un texto pegado más largo se corta.
-const MAX_NOTE: usize = 20_000;
 
 /// Lo último que se dibujó: si no cambia, no se repite.
 #[derive(PartialEq)]
@@ -74,8 +64,7 @@ pub struct Widget {
     shown: bool,
     /// Meses que se ha alejado del actual.
     month: i32,
-    /// Texto que se está escribiendo, y la ventana que tenía el foco.
-    writing: Option<(TextInput, HWND)>,
+    writing: Option<Memo>,
     /// Se consultan sus datos cada poco.
     pub sampling: bool,
 }
@@ -286,23 +275,8 @@ impl Widget {
     }
 
     fn memo(&self, gpu: &Gpu) -> Row {
-        let text = match &self.writing {
-            Some((input, _)) => input.text(),
-            None => &self.config.text,
-        };
-        let height = gpu.paragraph_height(text, Font::Note, self.scale(), self.memo_width());
-        Row::Memo {
-            text: text.to_owned(),
-            height: ((height / self.scale()).ceil() as i32 + 8).max(MEMO_MIN),
-            caret: self
-                .writing
-                .as_ref()
-                .map(|(input, _)| utf16_length(input.before_caret())),
-            selected: self
-                .writing
-                .as_ref()
-                .is_some_and(|(input, _)| input.is_selected()),
-        }
+        let writing = self.writing.as_ref();
+        memo::row(writing, &self.config.text, gpu, self.page(), MEMO_MIN)
     }
 
     fn draw(&self, gpu: &Gpu, state: &State, editing: bool) -> Result<()> {
@@ -443,19 +417,10 @@ impl Widget {
 
     /// Empieza a escribir, o lleva el cursor a ese punto del texto.
     fn write(&mut self, gpu: &Gpu, x: i32, y: i32) {
-        if self.writing.is_none() {
-            // SAFETY: Consulta de solo lectura.
-            let previous = unsafe { GetForegroundWindow() };
-            self.writing = Some((TextInput::lines(&self.config.text), previous));
-            self.window.focus();
-        }
-        let width = self.memo_width();
-        let scale = self.scale();
-        if let Some((input, _)) = &mut self.writing {
-            let at = (x as f32, y as f32);
-            let index = gpu.index_at(input.text(), Font::Note, scale, width, at);
-            input.place_caret(byte_at(input.text(), index));
-        }
+        let page = self.page();
+        self.writing
+            .get_or_insert_with(|| Memo::open(&self.config.text, &self.window))
+            .place(gpu, page, (x, y));
     }
 
     pub const fn is_writing(&self) -> bool {
@@ -465,8 +430,8 @@ impl Widget {
     /// Guarda en la configuración lo escrito. Devuelve si ha cambiado.
     pub fn keep_text(&mut self) -> bool {
         match &self.writing {
-            Some((input, _)) if input.text() != self.config.text => {
-                input.text().clone_into(&mut self.config.text);
+            Some(memo) if memo.now() != self.config.text => {
+                memo.now().clone_into(&mut self.config.text);
                 true
             }
             _ => false,
@@ -475,62 +440,22 @@ impl Widget {
 
     /// Deja de escribir y, si aún tiene el foco, lo devuelve.
     pub fn stop_writing(&mut self) {
-        if let Some((_, previous)) = self.writing.take() {
-            // SAFETY: Si la ventana anterior ya no existe, no hace nada.
-            unsafe {
-                if GetForegroundWindow() == self.hwnd() {
-                    let _ = SetForegroundWindow(previous);
-                }
-            }
+        if let Some(memo) = self.writing.take() {
+            memo.close();
             self.settle();
         }
     }
 
     pub fn text(&mut self, letter: char) {
-        if let Some((input, _)) = &mut self.writing {
-            match letter {
-                '\r' => input.insert("\n"),
-                _ if letter.is_control() => {}
-                _ => input.insert(letter.encode_utf8(&mut [0; 4])),
-            }
+        if let Some(memo) = &mut self.writing {
+            memo.text(letter);
         }
     }
 
     pub fn key(&mut self, gpu: &Gpu, key: Key) {
-        let (hwnd, width, scale) = (self.hwnd(), self.memo_width(), self.scale());
-        let Some((input, _)) = &mut self.writing else {
-            return;
-        };
-        match VIRTUAL_KEY(key.code) {
-            VK_LEFT => input.left(),
-            VK_RIGHT => input.right(),
-            VK_HOME if key.ctrl => input.home(),
-            VK_END if key.ctrl => input.end(),
-            VK_HOME => input.line_start(),
-            VK_END => input.line_end(),
-            VK_DELETE => input.delete(),
-            VK_BACK if key.ctrl => input.backspace_word(),
-            VK_BACK => input.backspace(),
-            VK_A if key.ctrl => input.select_all(),
-            code @ (VK_C | VK_X) if key.ctrl && input.is_selected() => {
-                if clipboard::set(hwnd, input.text()).is_ok() && code == VK_X {
-                    input.delete();
-                }
-            }
-            VK_V if key.ctrl => {
-                if let Some(text) = clipboard::get(hwnd) {
-                    let start: String = text.chars().take(MAX_NOTE).collect();
-                    input.insert(&start);
-                }
-            }
-            code @ (VK_UP | VK_DOWN) => {
-                let caret = utf16_length(input.before_caret());
-                let (x, y, height) = gpu.caret_at(input.text(), Font::Note, scale, width, caret);
-                let y = y + height * if code == VK_UP { -0.5 } else { 1.5 };
-                let index = gpu.index_at(input.text(), Font::Note, scale, width, (x, y));
-                input.place_caret(byte_at(input.text(), index));
-            }
-            _ => {}
+        let page = self.page();
+        if let Some(memo) = &mut self.writing {
+            memo.key(gpu, page, key);
         }
     }
 
@@ -567,8 +492,11 @@ impl Widget {
         ))
     }
 
-    fn memo_width(&self) -> i32 {
-        self.width() - view::sides(self.dpi(), self.frame())
+    fn page(&self) -> Page {
+        Page {
+            scale: self.scale(),
+            width: self.width() - view::sides(self.dpi(), self.frame()),
+        }
     }
 
     fn frame(&self) -> Frame {
@@ -595,37 +523,5 @@ const fn sized(left: i32, top: i32, (width, height): (i32, i32)) -> Rect {
         top,
         right: left + width,
         bottom: top + height,
-    }
-}
-
-/// DirectWrite cuenta en unidades UTF-16.
-fn utf16_length(text: &str) -> u32 {
-    text.encode_utf16().count() as u32
-}
-
-fn byte_at(text: &str, units: u32) -> usize {
-    let mut seen = 0;
-    for (byte, letter) in text.char_indices() {
-        if seen >= units {
-            return byte;
-        }
-        seen += letter.len_utf16() as u32;
-    }
-    text.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn positions_match_between_encodings() {
-        let text = "añ🙂o";
-        for (byte, _) in text.char_indices().chain([(text.len(), ' ')]) {
-            assert_eq!(byte_at(text, utf16_length(&text[..byte])), byte);
-        }
-        // En mitad de un emoji se va al siguiente carácter.
-        assert_eq!(byte_at(text, 3), text.len() - 1);
-        assert_eq!(byte_at(text, 99), text.len());
     }
 }

@@ -42,7 +42,18 @@ pub struct Dropped {
     pub names: Option<Vec<String>>,
 }
 
+/// Lo que pasa en una ventana que solo toma nota de los archivos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stowed {
+    /// Se arrastran archivos por encima.
+    Over,
+    Left,
+    /// Rutas de lo que se ha soltado. Nadie ha copiado ni movido nada.
+    Files(Vec<String>),
+}
+
 thread_local! {
+    static STOWED: RefCell<Vec<Stowed>> = const { RefCell::new(Vec::new()) };
     /// Lo que se arrastra ha salido de aquí.
     static OWN: Cell<bool> = const { Cell::new(false) };
     static DROPPED: RefCell<Vec<Dropped>> = const { RefCell::new(Vec::new()) };
@@ -51,6 +62,11 @@ thread_local! {
 /// Saca lo que se ha soltado desde la última vez.
 pub fn take() -> Vec<Dropped> {
     DROPPED.take()
+}
+
+/// Saca lo que ha pasado en la ventana de [`Door::shelf`].
+pub fn take_stowed() -> Vec<Stowed> {
+    STOWED.take()
 }
 
 /// Una ventana donde se pueden soltar cosas, hasta que esto se suelta.
@@ -64,14 +80,29 @@ impl Door {
             window,
             notify,
             desktop: RefCell::new(None),
-            // SAFETY: Objeto COM local. Sin él solo falta la imagen que
-            // acompaña al puntero.
-            picture: unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
-                .ok(),
+            picture: picture(),
         }
         .into();
-        // SAFETY: Lo garantiza quien llama; `Drop` lo retira.
-        unsafe { RegisterDragDrop(window, &target)? };
+        Self::register(window, &target)
+    }
+
+    /// Como [`Door::open`], pero solo se queda con las rutas: espera en
+    /// [`take_stowed`].
+    pub fn shelf(window: HWND, notify: fn()) -> Result<Self> {
+        let target: IDropTarget = ShelfTarget {
+            window,
+            notify,
+            useful: Cell::new(false),
+            picture: picture(),
+        }
+        .into();
+        Self::register(window, &target)
+    }
+
+    fn register(window: HWND, target: &IDropTarget) -> Result<Self> {
+        // SAFETY: La ventana es de este hilo, según quien llama; `Drop` lo
+        // retira.
+        unsafe { RegisterDragDrop(window, target)? };
         Ok(Self(window))
     }
 }
@@ -85,9 +116,28 @@ impl Drop for Door {
     }
 }
 
-/// Arrastra esos elementos hasta que se suelta el botón. Mientras tanto Windows
-/// atiende los mensajes.
+/// La imagen que acompaña al puntero. Sin ella se arrastra igual.
+fn picture() -> Option<IDropTargetHelper> {
+    // SAFETY: Objeto COM local.
+    unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok()
+}
+
+/// Arrastra esos elementos del escritorio hasta que se suelta el botón. Mientras
+/// tanto Windows atiende los mensajes.
 pub fn start(window: HWND, paths: &[String]) -> Result<()> {
+    OWN.set(true);
+    let done = carry(window, paths);
+    OWN.set(false);
+    done.map(|_| ())
+}
+
+/// Lo mismo con archivos de cualquier sitio. Devuelve si alguien los ha
+/// recibido.
+pub fn offer(window: HWND, paths: &[String]) -> Result<bool> {
+    carry(window, paths)
+}
+
+fn carry(window: HWND, paths: &[String]) -> Result<bool> {
     let mut ids: Vec<*const ITEMIDLIST> = Vec::new();
     // SAFETY: Los identificadores se liberan al salir; el resto son objetos COM
     // locales.
@@ -108,11 +158,9 @@ pub fn start(window: HWND, paths: &[String]) -> Result<()> {
         }
         let data: IDataObject = array?.BindToHandler(None, &BHID_DataObject)?;
         let _ = ReleaseCapture();
-        OWN.set(true);
         let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        let done = SHDoDragDrop(Some(window), &data, None, allowed);
-        OWN.set(false);
-        done.map(|_| ())
+        let done = SHDoDragDrop(Some(window), &data, None, allowed)?;
+        Ok(done != DROPEFFECT_NONE)
     }
 }
 
@@ -238,11 +286,115 @@ const fn point(at: &POINTL) -> POINT {
     POINT { x: at.x, y: at.y }
 }
 
+#[implement(IDropTarget)]
+struct ShelfTarget {
+    window: HWND,
+    notify: fn(),
+    /// Lo que pasa por encima son archivos.
+    useful: Cell<bool>,
+    picture: Option<IDropTargetHelper>,
+}
+
+impl ShelfTarget {
+    fn tell(&self, what: Stowed) {
+        STOWED.with_borrow_mut(|stowed| stowed.push(what));
+        (self.notify)();
+    }
+
+    /// De lo que permite el origen, lo que no toca el archivo.
+    fn harmless(&self, allowed: DROPEFFECT) -> DROPEFFECT {
+        [DROPEFFECT_LINK, DROPEFFECT_COPY]
+            .into_iter()
+            .find(|&effect| self.useful.get() && allowed.contains(effect))
+            .unwrap_or(DROPEFFECT_NONE)
+    }
+}
+
+impl IDropTarget_Impl for ShelfTarget_Impl {
+    fn DragEnter(
+        &self,
+        data: Ref<IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        at: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        // SAFETY: Objetos COM vivos durante la llamada.
+        unsafe {
+            let files = data.as_ref().map(|data| paths(data));
+            self.useful
+                .set(files.is_some_and(|files| files.is_ok_and(|files| !files.is_empty())));
+            *effect = self.harmless(*effect);
+            if let (Some(picture), Some(data)) = (&self.picture, data.as_ref()) {
+                let _ = picture.DragEnter(self.window, data, &point(at), *effect);
+            }
+        }
+        if self.useful.get() {
+            self.tell(Stowed::Over);
+        }
+        Ok(())
+    }
+
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        // SAFETY: Igual que en `DragEnter`.
+        unsafe {
+            *effect = self.harmless(*effect);
+            if let Some(picture) = &self.picture {
+                let _ = picture.DragOver(&point(at), *effect);
+            }
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        if let Some(picture) = &self.picture {
+            // SAFETY: Igual que en `DragEnter`.
+            let _ = unsafe { picture.DragLeave() };
+        }
+        self.tell(Stowed::Left);
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        data: Ref<IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        at: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        // SAFETY: Igual que en `DragEnter`.
+        let files = unsafe {
+            *effect = self.harmless(*effect);
+            if let (Some(picture), Some(data)) = (&self.picture, data.as_ref()) {
+                let _ = picture.Drop(data, &point(at), *effect);
+            }
+            data.as_ref().and_then(|data| paths(data).ok())
+        };
+        self.tell(Stowed::Files(files.unwrap_or_default()));
+        Ok(())
+    }
+}
+
 /// Los nombres de los archivos que lleva, sin su carpeta.
 ///
 /// # Safety
 /// `data` debe estar vivo.
 unsafe fn names(data: &IDataObject) -> Result<Vec<String>> {
+    // SAFETY: Lo garantiza quien llama.
+    let paths = unsafe { paths(data)? };
+    let name = |path: &String| {
+        path.trim_end_matches('\\')
+            .rsplit('\\')
+            .next()
+            .map(str::to_owned)
+    };
+    Ok(paths.iter().filter_map(name).collect())
+}
+
+/// Las rutas de los archivos que lleva.
+///
+/// # Safety
+/// `data` debe estar vivo.
+unsafe fn paths(data: &IDataObject) -> Result<Vec<String>> {
     let format = FORMATETC {
         cfFormat: CF_HDROP.0,
         dwAspect: DVASPECT_CONTENT.0,
@@ -256,15 +408,13 @@ unsafe fn names(data: &IDataObject) -> Result<Vec<String>> {
         let mut medium = data.GetData(&format)?;
         let files = HDROP(medium.u.hGlobal.0);
         let count = DragQueryFileW(files, u32::MAX, None);
-        let mut names = Vec::new();
+        let mut paths = Vec::new();
         for index in 0..count {
             let mut path = vec![0; DragQueryFileW(files, index, None) as usize + 1];
             let length = DragQueryFileW(files, index, Some(&mut path)) as usize;
-            let path = String::from_utf16_lossy(&path[..length]);
-            let name = path.trim_end_matches('\\').rsplit('\\').next();
-            names.extend(name.map(str::to_owned));
+            paths.push(String::from_utf16_lossy(&path[..length]));
         }
         ReleaseStgMedium(&mut medium);
-        Ok(names)
+        Ok(paths)
     }
 }

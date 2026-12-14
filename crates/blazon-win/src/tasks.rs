@@ -390,6 +390,11 @@ impl Process {
     }
 }
 
+/// El programa de una ventana.
+pub(crate) fn program(window: isize) -> Option<String> {
+    Process::of(HWND(window as _))?.path()
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: Lo abrió `open`.

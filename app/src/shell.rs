@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, Sender, channel},
     thread,
     time::{Duration, Instant},
@@ -17,7 +17,7 @@ use blazon_config::{
 use blazon_core::{Edge, Rect, until_next_minute};
 use blazon_win::{
     appearance, apps,
-    badges::Badges,
+    badges::{self, Badges},
     clipboard, desktop_icons, desktop_moves,
     desktops::{self, Desktops},
     dialogs,
@@ -25,7 +25,7 @@ use blazon_win::{
     hotkey::{Hotkey, Modifiers, WindowsKey},
     keys,
     monitors::{self, Monitor},
-    network,
+    network, promoted,
     session::SessionAction,
     signal, startup, taskbar,
     tasks::{self, Held, Tasks},
@@ -55,6 +55,7 @@ use crate::{
     log,
     menu::{self, Entry},
     modules::Action,
+    notch::{self, Notch},
     panel::{self, Anchor, Kind, Panel, Target, controls::Sample},
     render::{Family, Gpu},
     settings::{self, Act, Facts, Settings},
@@ -141,11 +142,13 @@ pub struct Shell {
     corners: Vec<Corners>,
     widgets: Widgets,
     groups: Groups,
+    notch: Notch,
     /// Las ventanas de los demás programas.
     frames: Frames,
     /// Falta comprobar si hay que dibujar algún widget.
     widgets_changed: bool,
     groups_changed: bool,
+    notch_changed: bool,
     gpu: Gpu,
     /// Solo si Windows tiene activadas las transparencias.
     blur: Option<Blur>,
@@ -198,6 +201,7 @@ impl Shell {
             pins: load_pins(&folder).unwrap_or_else(apps::windows_pins),
             opened: Vec::new(),
             badges: HashMap::new(),
+            unread: Vec::new(),
             overlays: HashMap::new(),
             tray: Vec::new(),
             flashing: Vec::new(),
@@ -224,9 +228,11 @@ impl Shell {
             corners: Vec::new(),
             widgets: Widgets::new(&folder),
             groups: Groups::new(&folder),
+            notch: Notch::new(&folder),
             frames: Frames::default(),
             widgets_changed: true,
             groups_changed: true,
+            notch_changed: true,
             gpu: Gpu::new(&config.style)?,
             blur: None,
             theme,
@@ -253,6 +259,7 @@ impl Shell {
         signal::watch_folder(&shell.folder, events::signal(Source::Config));
         desktops::watch(events::signal(Source::Desktops));
         network::watch(events::signal(Source::Network));
+        promoted::watch(events::signal(Source::Promoted));
         appearance::watch_wallpaper(events::signal(Source::Wallpaper));
         Ok(shell)
     }
@@ -294,6 +301,10 @@ impl Shell {
             self.groups.refresh(&self.gpu, &self.state)?;
         }
         self.groups_changed = false;
+        if changed || self.notch_changed {
+            self.notch.refresh(&self.gpu, &self.state)?;
+        }
+        self.notch_changed = false;
         self.place_corners()?;
         self.gpu.present()
     }
@@ -360,6 +371,7 @@ impl Shell {
                 if new {
                     self.groups.touch();
                     self.groups_changed = true;
+                    self.notch.touch();
                 }
                 new
             }
@@ -389,12 +401,43 @@ impl Shell {
                 false
             }
             Event::Tray => {
-                self.state.tray = self.tray.as_ref().map(Tray::icons).unwrap_or_default();
+                let icons = self.tray.as_ref().map(Tray::icons).unwrap_or_default();
+                let in_bar = |icons: &[TrayIcon]| {
+                    let promoted = icons.iter().filter(|icon| icon.promoted);
+                    let seen = promoted.map(|icon| (icon.key.clone(), icon.image.clone()));
+                    seen.collect::<Vec<_>>()
+                };
+                let moved = in_bar(&icons) != in_bar(&self.state.tray);
+                self.state.tray = icons;
                 self.panel_changed = true;
                 let overlays = self.tray.as_ref().map(Tray::overlays);
-                replace(&mut self.state.overlays, overlays.unwrap_or_default())
+                replace(&mut self.state.overlays, overlays.unwrap_or_default()) || moved
             }
-            Event::Badges => replace(&mut self.state.badges, self.badges.get()),
+            Event::Promoted => {
+                if let Some(tray) = &mut self.tray {
+                    tray.reload_promoted();
+                    events::signal(Source::Tray).send();
+                }
+                false
+            }
+            Event::Badges => {
+                let badges::Found { badges, unread } = self.badges.get();
+                self.state.unread = unread;
+                let changed = replace(&mut self.state.badges, badges);
+                self.notch.count(&self.state);
+                self.notch_changed = true;
+                changed
+            }
+            Event::Notch => {
+                self.notch.receive();
+                self.notch_changed = true;
+                false
+            }
+            Event::Stowed => {
+                self.notch.stow(&self.gpu, &self.state)?;
+                self.notch_changed = true;
+                false
+            }
             Event::Launcher => {
                 self.toggle_launcher(monitor_under_pointer)?;
                 false
@@ -437,6 +480,9 @@ impl Shell {
                 } else if self.widgets.has(hwnd) {
                     self.widgets.tick(hwnd);
                     self.widgets_changed = true;
+                } else if self.notch.has(hwnd) {
+                    self.notch.tick(&self.gpu, &self.state)?;
+                    self.notch_changed = true;
                 } else if self
                     .indicator
                     .as_ref()
@@ -453,6 +499,8 @@ impl Shell {
                 } else if let Some(settings) = self.settings_at(hwnd) {
                     let outcome = settings.press(x, y);
                     self.finish_settings(outcome)?;
+                } else if self.notch.has(hwnd) {
+                    self.notch.press(x, y);
                 } else if self.groups.has(hwnd) {
                     self.groups.press(hwnd, x, y);
                 } else if let Some(bar) = find(&mut self.bars, hwnd) {
@@ -474,6 +522,9 @@ impl Shell {
                 } else if let Some(settings) = self.focused_settings() {
                     settings.text(letter);
                     self.settings_changed = true;
+                } else if self.notch.is_writing() {
+                    self.notch.text(letter);
+                    self.notch_changed = true;
                 } else if self.groups.is_writing() {
                     self.groups.text(letter);
                     self.groups_changed = true;
@@ -493,6 +544,9 @@ impl Shell {
                 } else if let Some(settings) = self.focused_settings() {
                     let outcome = settings.key(key);
                     self.finish_settings(outcome)?;
+                } else if self.notch.is_writing() {
+                    self.notch.key(&self.gpu, key);
+                    self.notch_changed = true;
                 } else if self.groups.is_writing() {
                     self.groups.key(key);
                     self.groups_changed = true;
@@ -509,6 +563,9 @@ impl Shell {
                     self.close_panel()?;
                 } else if self.settings_at(hwnd).is_some() {
                     self.close_settings();
+                } else if self.notch.has(hwnd) {
+                    self.notch.dismiss();
+                    self.notch_changed = true;
                 } else if self.groups.has(hwnd) {
                     self.groups.dismiss(hwnd);
                     self.groups_changed = true;
@@ -592,6 +649,9 @@ impl Shell {
                     if let Some(outcome) = settings.pointer(Some((x, y))) {
                         self.finish_settings(outcome)?;
                     }
+                } else if self.notch.has(hwnd) {
+                    self.notch.pointer(&self.gpu, &self.state, Some((x, y)))?;
+                    self.notch_changed = true;
                 } else if self.groups.has(hwnd) {
                     let at = Some((x, y));
                     self.groups.pointer(&self.gpu, hwnd, at, &self.monitors)?;
@@ -611,6 +671,9 @@ impl Shell {
                     self.panel_changed |= panel.pointer(None).is_some();
                 } else if let Some(settings) = self.settings_at(hwnd) {
                     self.settings_changed |= settings.pointer(None).is_some();
+                } else if self.notch.has(hwnd) {
+                    self.notch.pointer(&self.gpu, &self.state, None)?;
+                    self.notch_changed = true;
                 } else if self.groups.has(hwnd) {
                     self.groups.pointer(&self.gpu, hwnd, None, &self.monitors)?;
                     self.groups_changed = true;
@@ -659,6 +722,11 @@ impl Shell {
                 if matches!(outcome, groups::Outcome::Menu) {
                     self.group_menu(hwnd)?;
                 }
+                false
+            }
+            Event::Click(hwnd, button, x, y) if self.notch.has(hwnd) => {
+                self.notch_changed = true;
+                self.click_notch(hwnd, button, (x, y))?;
                 false
             }
             Event::Click(hwnd, button, x, y) if self.widgets.has(hwnd) => {
@@ -743,6 +811,18 @@ impl Shell {
     }
 
     fn click(&mut self, hwnd: HWND, button: Button, action: Option<Action>) -> Result<bool> {
+        if let Some(Action::Icon(key)) = &action {
+            let mut icons = self.state.tray.iter();
+            if let Some(icon) = icons.find(|icon| icon.key == *key) {
+                let press = match button {
+                    Button::Left => Press::Left,
+                    Button::Middle => Press::Middle,
+                    Button::Right => Press::Right,
+                };
+                press_icon(icon, press);
+            }
+            return Ok(false);
+        }
         match (button, action) {
             (Button::Left, Some(action)) => match action {
                 Action::Launcher => {
@@ -758,6 +838,7 @@ impl Shell {
                 Action::Tray | Action::Network | Action::Volume | Action::Clock => {
                     self.open_panel(hwnd, &action)?;
                 }
+                Action::Icon(_) => {}
                 Action::Session => session_menu(hwnd),
                 Action::EditConfig => self.edit_config(),
             },
@@ -1296,6 +1377,118 @@ impl Shell {
         })
     }
 
+    /// En el monitor principal, por encima de su barra.
+    fn build_notch(&mut self) -> Result<()> {
+        self.notch_changed = true;
+        let main = self.monitors.iter().find(|monitor| monitor.is_primary());
+        let main = main.or(self.monitors.first()).copied();
+        let place = main.map(|monitor| {
+            let strip = free_area(&self.bars, &monitor).top - monitor.rect.top;
+            (monitor, (strip > 0).then_some(strip))
+        });
+        let lined = self.config.corners == 0;
+        self.notch.build(&self.gpu, self.instance, place, lined)?;
+        let home = self.notch.monitor().map(|monitor| monitor.handle);
+        for bar in &mut self.bars {
+            let top = bar
+                .docked_strip()
+                .is_some_and(|(edge, _)| edge == Edge::Top);
+            let hollow = top && home == Some(bar.monitor());
+            bar.set_hollow(&self.gpu, &self.state, hollow)?;
+        }
+        self.cover_notch()
+    }
+
+    fn cover_notch(&mut self) -> Result<()> {
+        let monitor = self.notch.monitor();
+        let covered = monitor.is_some_and(|monitor| self.state.is_covered(monitor.handle));
+        self.notch.set_covered(covered)
+    }
+
+    fn click_notch(&mut self, hwnd: HWND, button: Button, at: (i32, i32)) -> Result<()> {
+        match self.notch.click(&self.gpu, &self.state, button, at) {
+            notch::Outcome::Done => {}
+            notch::Outcome::Open(path) => launch(path),
+            notch::Outcome::App(app) => match self.state.windows_of(&app, None).first() {
+                Some(window) => tasks::activate(window.hwnd),
+                None => launch(app),
+            },
+            notch::Outcome::Calendar => {
+                let open = self.panel.as_ref().map(Panel::kind) == Some(Kind::Calendar);
+                self.close_panel()?;
+                if let (false, Some(monitor)) = (open, self.notch.monitor()) {
+                    let place = window::area(hwnd);
+                    let anchor = Anchor {
+                        edge: Edge::Top,
+                        bar: place,
+                        item: place,
+                        monitor,
+                    };
+                    self.show_panel(Kind::Calendar, anchor)?;
+                }
+            }
+            notch::Outcome::Menu(file) => self.notch_menu(hwnd, file)?,
+        }
+        Ok(())
+    }
+
+    fn notch_menu(&mut self, hwnd: HWND, file: Option<usize>) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Choice {
+            Open,
+            Folder,
+            Forget,
+            Empty,
+            Clear,
+            Notifications,
+            Off,
+        }
+        let path = file.and_then(|index| self.notch.files().get(index));
+        let path = path.cloned();
+        let mut entries = Vec::new();
+        if path.is_some() {
+            entries.extend([
+                Entry::Command("Abrir".into(), Choice::Open),
+                Entry::Command("Abrir su carpeta".into(), Choice::Folder),
+                Entry::Command("Quitar de la repisa, sin borrarlo".into(), Choice::Forget),
+                Entry::Separator,
+            ]);
+        }
+        if !self.notch.files().is_empty() {
+            let label = "Vaciar la repisa, sin borrar nada";
+            entries.push(Entry::Command(label.into(), Choice::Empty));
+        }
+        if self.notch.has_alerts() {
+            let label = "Limpiar todos los avisos";
+            entries.push(Entry::Command(label.into(), Choice::Clear));
+        }
+        entries.extend([
+            Entry::Command("Centro de notificaciones".into(), Choice::Notifications),
+            Entry::Separator,
+            Entry::Command("Quitar el notch".into(), Choice::Off),
+        ]);
+        match (menu::show(hwnd, entries), path) {
+            (Some(Choice::Open), Some(path)) => launch(path),
+            (Some(Choice::Folder), Some(path)) => {
+                if let Some(folder) = Path::new(&path).parent() {
+                    launch(folder.display().to_string());
+                }
+            }
+            (Some(Choice::Forget), Some(_)) => self.notch.forget(file),
+            (Some(Choice::Empty), _) => self.notch.forget(None),
+            (Some(Choice::Clear), _) => self.notch.clear_alerts(&self.state, None),
+            (Some(Choice::Notifications), _) => keys::notifications(),
+            (Some(Choice::Off), _) => self.toggle_notch()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn toggle_notch(&mut self) -> Result<()> {
+        self.notch.enable(!self.notch.is_enabled());
+        self.build_notch()
+    }
+
     /// Sustituye los iconos de Windows por los grupos, o al revés.
     fn toggle_groups(&mut self) -> Result<()> {
         self.groups.enable(!self.groups.is_enabled());
@@ -1604,6 +1797,11 @@ impl Shell {
             self.groups_changed = true;
             return Ok(());
         }
+        if self.notch.has(hwnd) {
+            self.notch.wheel(notches);
+            self.notch_changed = true;
+            return Ok(());
+        }
         if self.widgets.has(hwnd) {
             self.widgets.wheel(hwnd, notches);
             self.widgets_changed = true;
@@ -1712,6 +1910,7 @@ impl Shell {
             Settings,
             Widgets,
             Groups,
+            Notch,
             Edit,
             TaskManager,
             Quit,
@@ -1723,6 +1922,11 @@ impl Shell {
                 Entry::Checked(GROUPS.into(), Choice::Groups)
             } else {
                 Entry::Command(GROUPS.into(), Choice::Groups)
+            },
+            if self.notch.is_enabled() {
+                Entry::Checked("Notch".into(), Choice::Notch)
+            } else {
+                Entry::Command("Notch".into(), Choice::Notch)
             },
             Entry::Command("Administrador de tareas".into(), Choice::TaskManager),
             Entry::Separator,
@@ -1741,6 +1945,7 @@ impl Shell {
                 }
             }
             Some(Choice::Groups) => self.toggle_groups()?,
+            Some(Choice::Notch) => self.toggle_notch()?,
             Some(Choice::Edit) => self.edit_config(),
             Some(Choice::TaskManager) => launch("taskmgr.exe".into()),
             // SAFETY: Termina el bucle de este hilo.
@@ -1829,6 +2034,7 @@ impl Shell {
         for corners in &mut self.corners {
             corners.set_covered(self.state.is_covered(corners.monitor()))?;
         }
+        self.cover_notch()?;
         Ok(true)
     }
 
@@ -1843,6 +2049,11 @@ impl Shell {
         if self.groups.reload() {
             self.build_groups()?;
         }
+        if self.notch.reload() {
+            self.build_notch()?;
+        }
+        self.notch.recount(&self.state);
+        self.notch_changed = true;
         match Config::load(&self.folder) {
             Ok(config) => {
                 self.state.config_error = None;
@@ -1949,6 +2160,7 @@ impl Shell {
         self.indicator = None;
         self.widgets.clear();
         self.groups.clear();
+        self.notch.clear();
         self.bars.clear();
         self.corners.clear();
         if !appearance::has_transparency() {
@@ -1994,6 +2206,8 @@ impl Shell {
         self.build_widgets()?;
         self.build_groups()?;
         self.groups.refresh(&self.gpu, &self.state)?;
+        self.build_notch()?;
+        self.notch.refresh(&self.gpu, &self.state)?;
         self.gpu.present()
     }
 
@@ -2046,6 +2260,7 @@ impl Shell {
         self.indicator = None;
         self.widgets.clear();
         self.groups.clear();
+        self.notch.clear();
         self.bars.clear();
         self.corners.clear();
         self.gpu = Gpu::new(&self.config.style)?;
@@ -2062,6 +2277,7 @@ impl Drop for Shell {
         // Guarda la nota que se estuviera escribiendo.
         self.widgets.clear();
         self.groups.clear();
+        self.notch.clear();
         desktop_icons::restore();
         // Primero se libera el espacio y luego vuelve la barra de Windows.
         self.bars.clear();

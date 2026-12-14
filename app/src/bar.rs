@@ -67,6 +67,8 @@ pub struct Bar {
     covered: bool,
     /// Solo con `autohide`.
     tucked: bool,
+    /// El centro es del notch.
+    hollow: bool,
 }
 
 impl Bar {
@@ -114,6 +116,7 @@ impl Bar {
             items: Vec::new(),
             hover: None,
             covered: false,
+            hollow: false,
         };
         bar.strip = bar.edge().strip(monitor.rect, bar.thickness());
         bar.refresh(gpu, state)?;
@@ -325,6 +328,15 @@ impl Bar {
         Ok(())
     }
 
+    /// Deja el centro libre para el notch, o lo recupera.
+    pub fn set_hollow(&mut self, gpu: &Gpu, state: &State, hollow: bool) -> Result<()> {
+        if hollow == self.hollow {
+            return Ok(());
+        }
+        self.hollow = hollow;
+        self.refresh(gpu, state)
+    }
+
     /// Se aparta de las aplicaciones a pantalla completa, y vuelve después.
     pub fn set_covered(&mut self, gpu: &Gpu, state: &State, covered: bool) -> Result<()> {
         if covered == self.covered {
@@ -343,6 +355,9 @@ impl Bar {
                 .flat_map(|&module| modules::items(module, state, scope))
                 .collect::<Vec<Item>>()
         });
+        if self.hollow {
+            groups[1].clear();
+        }
         if state.warning().is_some() {
             groups[0].push(modules::warning());
         }
@@ -352,7 +367,9 @@ impl Bar {
     /// Lo que ocupa un elemento a lo largo de la barra.
     fn length(&self, gpu: &Gpu, state: &State, item: &Item) -> i32 {
         match &item.content {
-            Content::Glyph(_) | Content::Warning => self.px((self.config.size * 5 / 6).max(30)),
+            Content::Glyph(_) | Content::Image(_) | Content::Warning => {
+                self.px((self.config.size * 5 / 6).max(30))
+            }
             Content::App { .. } => self.px(self.config.size - 2),
             Content::Dot if state.carrying => self.px(DOT_TARGET),
             Content::Dot if item.active => self.px(DOT_ACTIVE),
@@ -461,6 +478,14 @@ impl Bar {
         }
         match &item.content {
             Content::Glyph(symbol) => painter.glyph(*symbol, area, palette.text),
+            Content::Image(image) => {
+                let side = self.px(16);
+                let place = centered(area, side, side, false);
+                match image {
+                    Some(image) => painter.image(image, place),
+                    None => painter.glyph('\u{ECAA}', place, palette.text),
+                }
+            }
             Content::Warning => painter.glyph('\u{E7BA}', area, palette.attention),
             Content::Clock => {
                 let lines = self.clock(state);

@@ -23,8 +23,9 @@ use windows::{
         D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT, D2D1_SHADOW_OPTIMIZATION_SPEED,
         D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
         D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_STROKE_STYLE_PROPERTIES,
-        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1,
-        ID2D1Brush, ID2D1CommandList, ID2D1Image, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1Brush, ID2D1CommandList, ID2D1Image,
+        ID2D1LinearGradientBrush, ID2D1RenderTarget,
     },
     Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
     Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -500,6 +501,60 @@ impl Painter<'_> {
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
             self.context.FillGeometry(&path, &brush, None);
+        }
+        Ok(())
+    }
+
+    /// Cuelga de una línea horizontal, que es el borde superior de `area`: se
+    /// une a ella con curvas hacia fuera y acaba con las esquinas redondas. El
+    /// contorno no lleva el lado de arriba.
+    pub fn hanging(
+        &self,
+        area: Rect,
+        (flare, round): (f32, f32),
+        (back, opacity): (Rgb, f32),
+        line: Option<(Rgb, f32)>,
+    ) -> Result<()> {
+        let half = self.scale / 2.0;
+        let (left, right) = (area.left as f32, area.right as f32);
+        let (top, bottom) = (area.top as f32 - half, area.bottom as f32 - half);
+        let (inner, outer) = (left + flare, right - flare);
+        // SAFETY: Igual que en `arc`.
+        unsafe {
+            let path = self.context.GetFactory()?.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            let turn = |to, radius: f32, sweep| {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: point(to),
+                    size: D2D_SIZE_F {
+                        width: radius,
+                        height: radius,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: sweep,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            };
+            let (out, back_in) = (
+                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            );
+            sink.BeginFigure(point((left, top)), D2D1_FIGURE_BEGIN_FILLED);
+            turn((inner, top + flare), flare, out);
+            sink.AddLine(point((inner, bottom - round)));
+            turn((inner + round, bottom), round, back_in);
+            sink.AddLine(point((outer - round, bottom)));
+            turn((outer, bottom - round), round, back_in);
+            sink.AddLine(point((outer, top + flare)));
+            turn((right, top), flare, out);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            let brush = self.brush(back, opacity)?;
+            self.context.FillGeometry(&path, &brush, None);
+            if let Some((color, opacity)) = line {
+                let brush = self.brush(color, opacity)?;
+                self.context.DrawGeometry(&path, &brush, self.scale, None);
+            }
         }
         Ok(())
     }

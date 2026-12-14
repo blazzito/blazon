@@ -104,6 +104,12 @@ pub enum Event {
     Desktop,
     /// Se ha soltado algo arrastrado en un grupo.
     Dropped,
+    /// El usuario ha cambiado qué iconos de la bandeja están siempre a la vista.
+    Promoted,
+    /// Ha llegado lo que suena, para el notch.
+    Notch,
+    /// Se arrastran o se sueltan archivos en el notch.
+    Stowed,
     /// Se ha elegido un archivo, o se ha cancelado.
     Files,
     /// Toca refrescar o cerrar una ventana.
@@ -172,6 +178,8 @@ pub enum Source {
     Widgets,
     Files,
     Desktop,
+    Notch,
+    Promoted,
 }
 
 thread_local! {
@@ -263,6 +271,10 @@ fn set_timer(hwnd: HWND, id: usize, milliseconds: u32) {
 /// Para lo que suelta Windows fuera de un procedimiento de ventana.
 pub fn dropped() {
     push(Event::Dropped);
+}
+
+pub fn stowed() {
+    push(Event::Stowed);
 }
 
 fn push(event: Event) -> LRESULT {
@@ -413,12 +425,14 @@ pub unsafe extern "system" fn controller_proc(
             code if code == Source::Network as usize => push(Event::Network),
             code if code == Source::Icons as usize => push(Event::Icons),
             code if code == Source::Tray as usize => push(Event::Tray),
+            code if code == Source::Promoted as usize => push(Event::Promoted),
             code if code == Source::Badges as usize => push(Event::Badges),
             code if code == Source::Panel as usize => push(Event::Panel),
             code if code == Source::Widgets as usize => push(Event::WidgetData),
             code if code == Source::Apps as usize => push(Event::Apps),
             code if code == Source::Files as usize => push(Event::Files),
             code if code == Source::Desktop as usize => push(Event::Desktop),
+            code if code == Source::Notch as usize => push(Event::Notch),
             code if code == Source::Seed as usize => push(Event::Appearance),
             code if code == Source::Wallpaper as usize => {
                 set_timer(hwnd, TIMER_APPEARANCE, APPEARANCE_SETTLE_MS);

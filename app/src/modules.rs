@@ -2,7 +2,14 @@
 //! saber en qué borde está la barra ni cómo se dibujan.
 
 use blazon_config::Module;
-use blazon_win::{network::Network, volume::Level};
+use std::sync::Arc;
+
+use blazon_win::{
+    apps::Icon,
+    network::Network,
+    tray::{Key, TrayIcon},
+    volume::Level,
+};
 
 use crate::state::{Mark, Scope, State};
 
@@ -26,6 +33,8 @@ pub enum Content {
         flashing: bool,
         mark: Option<Mark>,
     },
+    /// Un icono de la bandeja.
+    Image(Option<Arc<Icon>>),
     /// Un escritorio virtual.
     Dot,
 }
@@ -38,6 +47,8 @@ pub enum Action {
     Desktops,
     App(String),
     Tray,
+    /// Un icono de la bandeja que está siempre a la vista.
+    Icon(Key),
     Network,
     Volume,
     Clock,
@@ -51,7 +62,7 @@ pub fn items(module: Module, state: &State, scope: Scope) -> Vec<Item> {
         Module::Launcher => vec![glyph('\u{E71D}', Action::Launcher)],
         Module::Workspaces => workspaces(state),
         Module::Tasks => tasks(state, scope),
-        Module::Tray => vec![glyph('\u{E70E}', Action::Tray)],
+        Module::Tray => tray(state),
         Module::Network => vec![glyph(network_glyph(state.network), Action::Network)],
         Module::Volume => vec![glyph(volume_glyph(state.volume), Action::Volume)],
         Module::Clock => vec![Item {
@@ -82,6 +93,20 @@ fn workspaces(state: &State) -> Vec<Item> {
             active: index == state.desktops.current,
         })
         .chain([glyph('\u{E7C4}', Action::Desktops)])
+        .collect()
+}
+
+/// La flecha y, como en Windows, los que el usuario ha sacado de ella.
+fn tray(state: &State) -> Vec<Item> {
+    let image = |icon: &TrayIcon| Item {
+        content: Content::Image(icon.image.clone()),
+        action: Action::Icon(icon.key.clone()),
+        active: false,
+    };
+    let promoted = state.tray.iter().filter(|icon| icon.promoted);
+    [glyph('\u{E70E}', Action::Tray)]
+        .into_iter()
+        .chain(promoted.map(image))
         .collect()
 }
 

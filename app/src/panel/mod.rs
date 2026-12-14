@@ -428,7 +428,9 @@ impl Panel {
     pub fn draw(&mut self, gpu: &Gpu, state: &State) -> Result<()> {
         self.data.level = state.volume;
         if self.kind == Kind::Tray {
-            self.data.tray.clone_from(&state.tray);
+            // Los demás ya están en la barra.
+            let hidden = state.tray.iter().filter(|icon| !icon.promoted);
+            self.data.tray = hidden.cloned().collect();
         }
         let width = self.px(view::width(self.kind));
         let cards = cards(self.kind, &self.data);

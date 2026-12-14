@@ -3,6 +3,7 @@
 
 mod edit;
 mod groups;
+mod notch;
 mod shortcut;
 mod widgets;
 
@@ -21,6 +22,7 @@ pub use edit::{
     remove_theme, rounded, save_theme_as, theme_origin,
 };
 pub use groups::{Group, Groups, load_groups, save_groups};
+pub use notch::{Notch, Seen, load_notch, save_notch};
 pub use shortcut::Shortcut;
 pub use widgets::{
     ClockDesign, Design, MediaDesign, SystemDesign, Widget, WidgetKind, clamp_zoom, load_widgets,

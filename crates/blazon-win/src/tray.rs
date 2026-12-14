@@ -13,6 +13,7 @@ use std::{
     ffi::c_void,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc::channel},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use windows::{
@@ -31,20 +32,26 @@ use windows::{
                 DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
                 EVENT_OBJECT_SHOW, FindWindowW, GWLP_USERDATA, GetMessageW, GetPropW,
                 GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_TOPMOST,
-                IsWindow, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PostMessageW, PostQuitMessage,
-                RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetPropW, SetWindowLongPtrW,
-                SetWindowPos, WINEVENT_OUTOFCONTEXT, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-                WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                IsWindow, KillTimer, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PostMessageW,
+                PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetPropW, SetTimer,
+                SetWindowLongPtrW, SetWindowPos, WINEVENT_OUTOFCONTEXT, WM_APP, WM_COMMAND,
+                WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+                WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
     core::{Result, w},
 };
 
-use crate::{apps::Icon, signal::Signal, taskbar};
+use crate::{
+    apps::Icon,
+    promoted::{self, Promoted},
+    signal::Signal,
+    taskbar, tasks,
+};
 
 /// `wParam` del aviso `TaskbarCreated` que envía Blazon, para reconocerlo.
 pub const OWN_BROADCAST: usize = 0x424C_5A4E;
@@ -61,11 +68,19 @@ const LAST_TASKBAR_MESSAGE: u32 = WM_USER + 0x100;
 const COPY_NOTIFY_ICON: usize = 1;
 const FORWARD_TIMEOUT_MS: u32 = 3000;
 
+/// Al ocultar la barra de Explorer, él la vuelve a subir unas cuantas veces. Lo
+/// que se mande mientras tanto no llega aquí: se espera a que pase este rato
+/// sin que lo haga.
+const CALM_MS: u32 = 500;
+/// Después, si la sube ya no es por eso.
+const SETTLING: Duration = Duration::from_secs(10);
+const ANNOUNCE: usize = 1;
+
 const NIN_SELECT: u32 = WM_USER;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrayIcon {
-    key: Key,
+    pub key: Key,
     window: isize,
     id: u32,
     callback: u32,
@@ -73,10 +88,13 @@ pub struct TrayIcon {
     hidden: bool,
     pub tip: String,
     pub image: Option<Arc<Icon>>,
+    /// El usuario lo quiere siempre a la vista.
+    pub promoted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Key {
+/// Qué icono es, aunque cambie de aspecto.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
     Window(isize, u32),
     Guid([u8; 16]),
 }
@@ -108,6 +126,7 @@ pub struct Tray {
     contents: Arc<Mutex<Contents>>,
     window: isize,
     thread: Option<JoinHandle<()>>,
+    promoted: Vec<Promoted>,
 }
 
 impl Tray {
@@ -129,7 +148,13 @@ impl Tray {
             contents,
             window,
             thread: Some(thread),
+            promoted: promoted::read(),
         })
+    }
+
+    /// El usuario ha cambiado cuáles quiere siempre a la vista.
+    pub fn reload_promoted(&mut self) {
+        self.promoted = promoted::read();
     }
 
     /// Iconos que se pueden mostrar, en el orden en que aparecieron.
@@ -138,7 +163,23 @@ impl Tray {
         // Un programa que se cierra de golpe no retira su icono.
         contents.icons.retain(|icon| exists(icon.window));
         let visible = contents.icons.iter().filter(|icon| icon.is_visible());
-        visible.cloned().collect()
+        let icons: Vec<TrayIcon> = visible.cloned().collect();
+        drop(contents);
+        let promoted = |icon: &TrayIcon| {
+            let guid = match icon.key {
+                Key::Guid(guid) => Some(guid),
+                Key::Window(..) => None,
+            };
+            let mut known = self.promoted.iter();
+            known.any(|known| known.is(|| tasks::program(icon.window), icon.id, guid))
+        };
+        icons
+            .into_iter()
+            .map(|icon| TrayIcon {
+                promoted: promoted(&icon),
+                ..icon
+            })
+            .collect()
     }
 
     pub fn overlays(&self) -> HashMap<isize, Arc<Icon>> {
@@ -233,15 +274,22 @@ unsafe fn host(contents: Arc<Mutex<Contents>>, changed: Signal, created: impl Fn
         created(window.0 as isize);
         watch_explorer(real, window);
         let moves = watch_order(real);
-        // Las aplicaciones vuelven a añadir sus iconos al recibirlo.
-        let announce = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let mark = WPARAM(OWN_BROADCAST);
-        let _ = PostMessageW(Some(HWND_BROADCAST), announce, mark, LPARAM(0));
+        SetTimer(Some(window), ANNOUNCE, CALM_MS, None);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             DispatchMessageW(&message);
         }
         let _ = UnhookWinEvent(moves);
+    }
+}
+
+/// Las aplicaciones vuelven a añadir sus iconos al recibirlo.
+fn announce() {
+    // SAFETY: Mensaje sin punteros.
+    unsafe {
+        let message = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let mark = WPARAM(OWN_BROADCAST);
+        let _ = PostMessageW(Some(HWND_BROADCAST), message, mark, LPARAM(0));
     }
 }
 
@@ -282,6 +330,9 @@ unsafe extern "system" fn real_changed(
             let ours = OURS.get();
             if !ours.is_invalid() && first != ours {
                 raise(ours);
+                if STARTED.with(Instant::elapsed) < SETTLING {
+                    SetTimer(Some(ours), ANNOUNCE, CALM_MS, None);
+                }
             }
         }
     }
@@ -290,6 +341,7 @@ unsafe extern "system" fn real_changed(
 thread_local! {
     /// La ventana de este hilo, para `real_changed`.
     static OURS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static STARTED: Instant = Instant::now();
 }
 
 unsafe fn create(host: *mut Host) -> Result<HWND> {
@@ -333,6 +385,8 @@ unsafe fn create(host: *mut Host) -> Result<HWND> {
             Some(windows::Win32::Foundation::HANDLE(window.0)),
         )?;
         OURS.set(window);
+        // Empieza a contar.
+        STARTED.with(|_| ());
         raise(window);
         Ok(window)
     }
@@ -395,6 +449,11 @@ unsafe extern "system" fn procedure(
                 forward(band, message, wparam, lparam)
             }
             WM_COMMAND => forward(host.real, message, wparam, lparam),
+            WM_TIMER => {
+                let _ = KillTimer(Some(window), wparam.0);
+                announce();
+                LRESULT(0)
+            }
             WM_STOP => {
                 let _ = DestroyWindow(window);
                 LRESULT(0)
@@ -543,6 +602,7 @@ impl Contents {
                 hidden: false,
                 tip: String::new(),
                 image: None,
+                promoted: false,
             });
             self.icons.len() - 1
         });

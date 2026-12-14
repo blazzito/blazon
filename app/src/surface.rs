@@ -72,6 +72,31 @@ pub fn docked(
     Ok(())
 }
 
+/// Lo que cuelga del centro de una barra de arriba, o de la pantalla. `area`
+/// empieza donde acaba la barra; con `lined`, continúa la línea de esta.
+pub fn hanging(
+    painter: &Painter,
+    area: Rect,
+    shape: (f32, f32),
+    lined: bool,
+    palette: &Palette,
+    style: &Style,
+) -> Result<()> {
+    let line = painter.px(1).max(1);
+    let cover = Rect {
+        top: area.top - line,
+        bottom: area.top,
+        ..area
+    };
+    painter.fill(cover, 0.0, palette.background, 1.0)?;
+    // En el centro de la pantalla, la línea de la barra va a medio camino.
+    let color = palette
+        .second
+        .map_or(palette.accent, |second| palette.accent.mix(second, 0.5));
+    let border = (lined && style.border > 0.0).then_some((color, style.border * 0.8));
+    painter.hanging(area, shape, (palette.background, 1.0), border)
+}
+
 /// La sombra de lo que va sin fondo: lo contrario que el texto.
 pub fn light(palette: &Palette, style: &Style) -> Light {
     let shade = if palette.text.lightness() > 0.5 {
