@@ -86,8 +86,22 @@ try {
     }
 
     # --- Compilar ------------------------------------------------------------
+    # Los mensajes de error de Rust guardan dónde estaba cada archivo al compilar:
+    # se cambia esa ruta, que lleva el nombre del usuario de Windows.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        "--remap-path-prefix=$(Join-Path $env:USERPROFILE '.rustup')=rustup"
+        "--remap-path-prefix=$cargoHome=cargo"
+        "--remap-path-prefix=$root=blazon"
+    ) -join [char]0x1f
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { throw "Falló la compilación." }
+    $bytes = [System.IO.File]::ReadAllBytes((Join-Path $root "target\release\blazon.exe"))
+    foreach ($encoding in [System.Text.Encoding]::GetEncoding(28591), [System.Text.Encoding]::Unicode) {
+        if ($encoding.GetString($bytes).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "El ejecutable lleva dentro la ruta $env:USERPROFILE."
+        }
+    }
     $bundle = Join-Path $root "target\release\bundle"
     New-Item -ItemType Directory -Force $bundle | Out-Null
     $setupName = "Blazon_${version}_x64-setup.exe"
@@ -134,6 +148,6 @@ try {
     Write-Host "Publicado: https://github.com/$repo/releases/tag/$tag"
 }
 finally {
-    Remove-Item env:GH_TOKEN, env:TAURI_SIGNING_PRIVATE_KEY_PATH, env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+    Remove-Item env:GH_TOKEN, env:CARGO_ENCODED_RUSTFLAGS, env:TAURI_SIGNING_PRIVATE_KEY_PATH, env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
     Pop-Location
 }

@@ -23,14 +23,14 @@ use windows::Win32::{
             DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
             EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
-            EndMenu, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HTCLIENT, KillTimer,
-            MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
+            EndMenu, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_TOP,
+            KillTimer, MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
             RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-            WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+            WA_INACTIVE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
             WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION,
             WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
             WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
+            WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
         },
     },
 };
@@ -546,6 +546,19 @@ pub unsafe extern "system" fn bar_proc(
         }
         // Pulsar la barra no le quita el foco a la aplicación activa.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Al activarse para enseñar un menú, Windows la subiría por encima del
+        // notch. Los cambios de capa propios nunca usan HWND_TOP.
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: Con este mensaje, `lparam` apunta a un WINDOWPOS que se
+            // puede cambiar.
+            unsafe {
+                let place = &mut *(lparam.0 as *mut WINDOWPOS);
+                if place.hwndInsertAfter == HWND_TOP {
+                    place.flags |= SWP_NOZORDER;
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
         // Una barra no se cierra por su cuenta (Alt+F4).
         WM_CLOSE => LRESULT(0),
         // SAFETY: Se reenvía sin cambios.
