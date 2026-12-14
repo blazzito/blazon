@@ -90,6 +90,8 @@ pub struct Config {
     /// Al mover una ventana junto a otra se pega a ella o, con Mayúsculas, se
     /// reparten el sitio.
     pub docking: bool,
+    /// Miniaturas de las ventanas al señalar una aplicación en la barra.
+    pub previews: bool,
     /// Al abrirse, mira si hay una versión nueva.
     pub updates: bool,
     /// Lado de la barra principal, si no es el que dice el tema.
@@ -367,6 +369,7 @@ impl Default for Config {
             hide_windows_taskbar: true,
             windows: WindowFrames::Full,
             docking: true,
+            previews: true,
             updates: true,
             position: Position::Auto,
             corners: 0,

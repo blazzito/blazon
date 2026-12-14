@@ -60,6 +60,7 @@ use crate::{
     modules::Action,
     notch::{self, Notch},
     panel::{self, Anchor, Kind, Panel, Target, controls::Sample},
+    preview::{Preview, Spot},
     render::{Family, Gpu},
     settings::{self, Act, Facts, Page, Settings},
     state::State,
@@ -130,6 +131,14 @@ pub struct Shell {
     picked: (Sender<Picked>, Receiver<Picked>),
     launcher: Option<Launcher>,
     panel: Option<Panel>,
+    /// Miniaturas de la aplicación señalada en una barra.
+    preview: Option<Preview>,
+    preview_changed: bool,
+    /// Ventanas que se han sacado de debajo de una barra, y dónde estaban. Si
+    /// una vuelve al mismo sitio es que lo quiere: no se insiste.
+    rescued: HashMap<isize, Rect>,
+    /// Se ha pulsado ya: no vuelven a salir hasta señalar otra cosa.
+    pressed_app: Option<String>,
     closing: Option<Closing>,
     /// Ventana que mueve el usuario, por si la suelta en un escritorio.
     held: Option<Held>,
@@ -226,6 +235,10 @@ impl Shell {
             picked: channel(),
             launcher: None,
             panel: None,
+            preview: None,
+            preview_changed: false,
+            rescued: HashMap::new(),
+            pressed_app: None,
             closing: None,
             held: None,
             docking: Docking::default(),
@@ -304,6 +317,10 @@ impl Shell {
             panel.draw(&self.gpu, &self.state)?;
         }
         self.panel_changed = false;
+        if changed || self.preview_changed {
+            self.draw_preview()?;
+        }
+        self.preview_changed = false;
         if self.settings_changed
             && let Some(settings) = &mut self.settings
         {
@@ -508,6 +525,11 @@ impl Shell {
                 if let Some(panel) = self.panel_at(hwnd) {
                     panel.tick();
                     self.panel_changed = true;
+                } else if let Some(preview) = self.preview_at(hwnd) {
+                    if preview.tick() {
+                        self.close_preview();
+                    }
+                    self.preview_changed = true;
                 } else if self.widgets.has(hwnd) {
                     self.widgets.tick(hwnd);
                     self.widgets_changed = true;
@@ -696,10 +718,14 @@ impl Shell {
                 } else if self.widgets.has(hwnd) {
                     self.widgets.pointer(hwnd, Some((x, y)), &self.monitors)?;
                     self.widgets_changed = true;
+                } else if let Some(preview) = self.preview_at(hwnd) {
+                    self.preview_changed |= preview.pointer(Some((x, y)));
                 } else if self.lifts(x, y) {
+                    self.close_preview();
                     self.carry(true)?;
                 } else if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.pointer(&self.gpu, &self.state, Some((x, y)))?;
+                    self.point_app(hwnd)?;
                 }
                 false
             }
@@ -722,6 +748,9 @@ impl Shell {
                     if bar.autohides() {
                         events::schedule_hide(hwnd);
                     }
+                    self.point_app(hwnd)?;
+                } else if let Some(preview) = self.preview_at(hwnd) {
+                    self.preview_changed |= preview.pointer(None);
                 }
                 false
             }
@@ -729,6 +758,7 @@ impl Shell {
                 // Lo que ha abierto la barra sigue a su lado: se espera.
                 if self.panel.is_none()
                     && self.launcher.is_none()
+                    && self.preview.is_none()
                     && let Some(bar) = find(&mut self.bars, hwnd)
                 {
                     bar.tuck()?;
@@ -744,6 +774,10 @@ impl Shell {
             }
             Event::Click(hwnd, button, x, y) if self.panel_at(hwnd).is_some() => {
                 self.click_panel(button, x, y)?;
+                false
+            }
+            Event::Click(hwnd, button, x, y) if self.preview_at(hwnd).is_some() => {
+                self.click_preview(button, x, y);
                 false
             }
             Event::Click(hwnd, button, x, y) if self.settings_at(hwnd).is_some() => {
@@ -787,6 +821,17 @@ impl Shell {
                 self.lifted = None;
                 let bar = find(&mut self.bars, hwnd);
                 let action = bar.and_then(|bar| bar.action_at(x, y)).cloned();
+                self.close_preview();
+                self.pressed_app = match &action {
+                    Some(Action::App(app)) => Some(app.clone()),
+                    _ => None,
+                };
+                if let (Button::Left, Some(Action::App(app)), Some(launcher)) =
+                    (button, &action, &mut self.launcher)
+                    && !self.state.windows_of(app, None).is_empty()
+                {
+                    launcher.forget_previous();
+                }
                 if (button, &action) != (Button::Left, &Some(Action::Launcher)) {
                     self.close_launcher();
                 }
@@ -1271,6 +1316,87 @@ impl Shell {
         Ok(())
     }
 
+    fn preview_at(&mut self, hwnd: HWND) -> Option<&mut Preview> {
+        self.preview.as_mut().filter(|open| open.hwnd() == hwnd)
+    }
+
+    /// Prepara, cambia o retira las miniaturas según lo que se señala en esa
+    /// barra.
+    fn point_app(&mut self, hwnd: HWND) -> Result<()> {
+        let Some(bar) = self.bars.iter().find(|bar| bar.hwnd() == hwnd) else {
+            return Ok(());
+        };
+        let scope = bar.tasks_monitor();
+        let pointed = match bar.hovered() {
+            Some(action @ Action::App(app)) => bar.anchor(action).map(|anchor| (app, anchor)),
+            _ => None,
+        };
+        if pointed.as_ref().map(|(app, _)| *app) != self.pressed_app.as_ref() {
+            self.pressed_app = None;
+        }
+        let busy = !self.config.previews
+            || self.state.carrying
+            || self.panel.is_some()
+            || self.pressed_app.is_some();
+        let pointed = pointed
+            .filter(|(app, _)| !busy && !self.state.windows_of(app, scope).is_empty())
+            .map(|(app, anchor)| (app.clone(), anchor));
+        match (pointed, &mut self.preview) {
+            (Some((app, anchor)), Some(preview)) => {
+                self.preview_changed |= preview.point(&app, anchor, scope);
+            }
+            (Some((app, anchor)), None) => {
+                self.preview = Some(Preview::new(
+                    &self.gpu,
+                    self.blur.as_ref(),
+                    self.instance,
+                    self.config.launcher.clone(),
+                    app,
+                    (anchor, scope),
+                )?);
+            }
+            (None, Some(preview)) => {
+                if preview.leave() {
+                    self.close_preview();
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    fn draw_preview(&mut self) -> Result<()> {
+        if let Some(preview) = &mut self.preview
+            && !preview.draw(&self.gpu, &self.state)?
+        {
+            // Se ha cerrado la última ventana.
+            self.close_preview();
+        }
+        Ok(())
+    }
+
+    fn close_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.hide_bars();
+        }
+    }
+
+    fn click_preview(&mut self, button: Button, x: i32, y: i32) {
+        let spot = self
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.spot_at(x, y));
+        match (button, spot) {
+            (Button::Left, Some(Spot::Window(hwnd))) => {
+                self.close_preview();
+                tasks::activate(hwnd);
+            }
+            (Button::Left, Some(Spot::Close(hwnd)))
+            | (Button::Middle, Some(Spot::Window(hwnd) | Spot::Close(hwnd))) => tasks::close(hwnd),
+            _ => {}
+        }
+    }
+
     /// Las que se ocultan solas, si el puntero ya no está en ellas.
     fn hide_bars(&self) {
         for bar in self.bars.iter().filter(|bar| bar.autohides()) {
@@ -1473,6 +1599,9 @@ impl Shell {
         let peeking = self.launcher.is_some() || (self.peeking && busy);
         if std::mem::replace(&mut self.peeking, peeking) != peeking {
             self.notch_changed = true;
+            if !peeking {
+                self.close_preview();
+            }
             self.cover_all()?;
         }
         Ok(())
@@ -2135,12 +2264,42 @@ impl Shell {
 
     fn update_windows(&mut self) -> Result<bool> {
         self.hide_taskbar();
-        if !self.state.set_windows(self.tasks.list()) {
+        let changed = self.state.set_windows(self.tasks.list());
+        self.rescue_titles();
+        if !changed {
             return Ok(false);
         }
         self.dress();
         self.cover_all()?;
         Ok(true)
+    }
+
+    /// Con el título debajo de la barra no habría por dónde coger la ventana.
+    fn rescue_titles(&mut self) {
+        // Mientras se arrastra, manda quien la arrastra.
+        if self.held.is_some() {
+            return;
+        }
+        for window in &self.state.windows {
+            if window.minimized || window.fullscreen || tasks::is_maximized(window.hwnd) {
+                continue;
+            }
+            let mut monitors = self.monitors.iter();
+            let monitor = monitors.find(|monitor| monitor.handle == window.monitor);
+            let (Some(monitor), Some(place)) = (monitor, blazon_win::docking::place(window.hwnd))
+            else {
+                continue;
+            };
+            let Some(by) = blazon_core::hidden_title(place, free_area(&self.bars, monitor)) else {
+                continue;
+            };
+            if self.rescued.insert(window.hwnd.0 as isize, place) != Some(place) {
+                tasks::lower(window.hwnd, by);
+            }
+        }
+        let windows = &self.state.windows;
+        self.rescued
+            .retain(|&hwnd, _| windows.iter().any(|window| window.hwnd.0 as isize == hwnd));
     }
 
     fn reload(&mut self) -> Result<bool> {
@@ -2265,6 +2424,7 @@ impl Shell {
     fn rebuild(&mut self) -> Result<()> {
         // Estaban colocados según las barras de antes.
         self.close_panel()?;
+        self.preview = None;
         self.indicator = None;
         self.widgets.clear();
         self.groups.clear();

@@ -16,7 +16,7 @@ Customise the whole Windows 11 desktop with a single light, native app: its own 
 
 ## Features
 
-- **Bar** instead of the Windows taskbar. Six layouts (floating, island, dock, frame, minimal and classic), on any edge of every monitor, or define your own module by module.
+- **Bar** instead of the Windows taskbar. Six layouts (floating, island, dock, frame, minimal and classic), on any edge of every monitor, or define your own module by module. Pointing at an app shows live previews of its windows.
 - **Notch**: clock, what is playing and pending notifications per app, even with Windows in Do Not Disturb. Open it for media controls, a shelf to keep files at hand and a quick note.
 - **Claude in the notch** (optional). See [Claude](#claude).
 - **Launcher**: apps, calculator and custom commands. Opens with `Alt+Shift+Space` and, if you want, the Windows key. Also over a full-screen game, together with the bar and the notch.

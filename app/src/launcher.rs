@@ -122,6 +122,12 @@ impl Launcher {
         self.window.hwnd()
     }
 
+    /// Al cerrarse no devolverá el foco: lo va a tomar otra ventana, y un juego
+    /// a pantalla completa saldría y se escondería otra vez.
+    pub fn forget_previous(&mut self) {
+        self.previous = HWND::default();
+    }
+
     /// Devuelve el foco a quien lo tenía, si nadie lo ha tomado ya.
     pub fn close(self) {
         // SAFETY: Si la ventana anterior ya no existe, no hace nada.

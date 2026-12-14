@@ -27,6 +27,9 @@ theme = "blazzito"
 # lado de otra, se reparten el sitio de esta.
 # docking = true
 
+# Al señalar una aplicación abierta en la barra, enseña sus ventanas.
+# previews = true
+
 # Al abrirse, mira en GitHub si hay una versión nueva. Nunca se instala sola.
 # updates = true
 

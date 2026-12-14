@@ -23,14 +23,15 @@ use windows::Win32::{
             DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
             EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
-            EndMenu, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HTCLIENT, KillTimer,
-            MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
-            RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-            WA_INACTIVE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION,
-            WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
+            EndMenu, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
+            HTCLIENT, KillTimer, MA_NOACTIVATE, PostMessageW, PostQuitMessage,
+            RegisterShellHookWindow, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+            SetTimer, SetWindowPos, WA_INACTIVE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
+            WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+            WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+            WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
         },
     },
 };
@@ -194,6 +195,9 @@ thread_local! {
     static SURROGATE: Cell<u16> = const { Cell::new(0) };
     /// Aviso de cada movimiento de la ventana que arrastra el usuario.
     static FOLLOWING: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
+    /// Lo mismo de la ventana activa: un juego puede ocupar la pantalla cuando
+    /// ya lleva un rato abierto.
+    static WATCHING: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static CONTROLLER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static MESSAGES: Cell<Registered> = const { Cell::new(Registered { explorer: 0, shell: 0 }) };
 }
@@ -232,6 +236,7 @@ pub fn listen(controller: HWND) {
                 WINEVENT_OUTOFCONTEXT,
             );
         }
+        watch(GetForegroundWindow());
     }
 }
 
@@ -326,6 +331,7 @@ unsafe extern "system" fn window_changed(
         return;
     }
     match event {
+        EVENT_SYSTEM_FOREGROUND => watch(hwnd),
         EVENT_SYSTEM_MOVESIZESTART => {
             follow(Some(hwnd));
             push(Event::Grabbed(hwnd));
@@ -342,27 +348,57 @@ unsafe extern "system" fn window_changed(
 
 /// Sigue a la ventana que el usuario mueve, y solo mientras la mueve.
 fn follow(hwnd: Option<HWND>) {
-    let hook = hwnd.map(|hwnd| {
-        let mut process = 0;
-        // SAFETY: `window_moved` no tiene estado, y se quita al soltarla.
-        unsafe {
-            let thread = GetWindowThreadProcessId(hwnd, Some(&mut process));
-            SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(window_moved),
-                process,
-                thread,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        }
-    });
-    if let Some(old) = FOLLOWING.replace(hook) {
+    let hook = hwnd.map(|hwnd| on_move(hwnd, window_moved));
+    unhook(FOLLOWING.replace(hook));
+}
+
+/// Vigila el sitio de la ventana activa, y solo el de esa.
+fn watch(hwnd: HWND) {
+    let hook = (!hwnd.is_invalid()).then(|| on_move(hwnd, active_moved));
+    unhook(WATCHING.replace(hook));
+}
+
+type Moved = unsafe extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32);
+
+fn on_move(hwnd: HWND, moved: Moved) -> HWINEVENTHOOK {
+    let mut process = 0;
+    // SAFETY: Las funciones que se pasan no tienen estado.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut process));
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(moved),
+            process,
+            thread,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    }
+}
+
+fn unhook(hook: Option<HWINEVENTHOOK>) {
+    if let Some(hook) = hook {
         // SAFETY: Lo puso este hilo.
         unsafe {
-            let _ = UnhookWinEvent(old);
+            let _ = UnhookWinEvent(hook);
         }
+    }
+}
+
+unsafe extern "system" fn active_moved(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // También llegan los del cursor y los de las ventanas que lleva dentro.
+    // SAFETY: Consulta de solo lectura.
+    if object == 0 && !hwnd.is_invalid() && hwnd == unsafe { GetForegroundWindow() } {
+        windows_may_have_changed();
     }
 }
 

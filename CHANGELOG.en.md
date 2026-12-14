@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- **Taskbar previews**: pointing at an open app shows its windows live, one preview each. Switch to them or close them from there. Can be turned off in Ajustes > Sistema (Settings > System). Games that minimize when they leave full screen show their icon.
+- A window that ends up with its title under the bar moves down by itself, so it can be grabbed.
+- The bar now gets out of the way of games that fill the screen with a regular window, such as Minecraft launched from CurseForge, and of those that resize after they have been open for a while.
+
 ## 0.1.0
 
 First release. The app itself is in Spanish.

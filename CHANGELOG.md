@@ -1,5 +1,11 @@
 # Novedades
 
+## 0.1.1
+
+- **Miniaturas en la barra**: al señalar una aplicación abierta se ven sus ventanas en vivo, una por cada una. Desde ahí se cambia a ellas o se cierran. Se puede apagar en Ajustes > Sistema. De los juegos que se minimizan al salir de la pantalla completa se ve el icono.
+- Una ventana que queda con el título debajo de la barra baja sola, para poder cogerla.
+- La barra ya se aparta de los juegos que ocupan la pantalla con una ventana normal, como Minecraft abierto desde CurseForge, y de los que cambian de tamaño cuando ya llevan un rato abiertos.
+
 ## 0.1.0
 
 Primera versión.

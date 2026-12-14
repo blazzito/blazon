@@ -22,6 +22,25 @@ impl Thumbnail {
             .map(Self)
     }
 
+    /// Lo que mide la ventana, o lo que Windows guarda de ella si está
+    /// minimizada.
+    pub fn size(&self) -> (i32, i32) {
+        // SAFETY: La miniatura sigue registrada mientras exista `self`.
+        let size = unsafe { DwmQueryThumbnailSourceSize(self.0) }.unwrap_or_default();
+        (size.cx, size.cy)
+    }
+
+    pub fn hide(&self) {
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE,
+            ..Default::default()
+        };
+        // SAFETY: Igual que en `size`.
+        unsafe {
+            let _ = DwmUpdateThumbnailProperties(self.0, &properties);
+        }
+    }
+
     /// La coloca en `place`, sin salirse de `limits`. Las dos son zonas de la
     /// ventana donde se ve.
     pub fn show(&self, place: Rect, limits: Rect) {

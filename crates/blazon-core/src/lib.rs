@@ -49,6 +49,32 @@ impl Rect {
         }
     }
 
+    /// Lo mismo, medido desde su propia esquina.
+    pub const fn at_origin(self) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: self.width(),
+            bottom: self.height(),
+        }
+    }
+
+    /// Algo de ese tamaño en su centro, encogido si no cabe y sin deformarlo.
+    pub fn fitted(self, width: i32, height: i32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        let ratio = (self.width() as f32 / width as f32)
+            .min(self.height() as f32 / height as f32)
+            .min(1.0);
+        let side = |length: i32| ((length as f32 * ratio).round() as i32).max(1);
+        Self {
+            left: 0,
+            top: 0,
+            right: side(width),
+            bottom: side(height),
+        }
+        .centered_in(self)
+    }
+
     /// Si a `old` solo se le ha arrastrado un borde o una esquina: los
     /// contrarios siguen en su sitio.
     pub const fn is_resized_from(self, old: Self) -> bool {
@@ -89,6 +115,37 @@ impl Rect {
             right: self.right - by,
             bottom: self.bottom - by,
         }
+    }
+}
+
+/// Si una ventana ocupa la pantalla entera. `work` es lo que queda libre en
+/// ella, y `maximized`, si lo está y conserva su barra de título.
+pub const fn is_fullscreen(window: Rect, screen: Rect, work: Rect, maximized: bool) -> bool {
+    // Algunos juegos piden el tamaño de la pantalla para una ventana con marco:
+    // Windows la recorta y se queda a unos píxeles del borde de abajo.
+    const SLACK: i32 = 16;
+    if maximized {
+        // Si nadie reserva espacio, todas las maximizadas la cubren. Si se
+        // reserva, solo lo hace quien no lo respeta.
+        let reserved = !work.covers(screen);
+        return reserved && window.covers(screen);
+    }
+    let window = Rect {
+        bottom: window.bottom + SLACK,
+        ..window
+    };
+    window.covers(screen)
+}
+
+/// Cuánto hay que bajar una ventana para que su título, que es por donde se
+/// coge, no quede debajo de la barra de arriba. `free` es lo que dejan las
+/// barras en su monitor.
+pub const fn hidden_title(window: Rect, free: Rect) -> Option<i32> {
+    let here = window.left < free.right && free.left < window.right && window.bottom > free.top;
+    if here && window.top < free.top {
+        Some(free.top - window.top)
+    } else {
+        None
     }
 }
 
@@ -236,6 +293,67 @@ mod tests {
         assert!(!rect(100, 20, 500, 320).is_resized_from(old));
         assert!(!rect(30, 10, 330, 210).is_resized_from(old));
         assert!(!old.is_resized_from(old));
+    }
+
+    #[test]
+    fn previews_keep_their_shape() {
+        let area = Rect {
+            left: 10,
+            top: 10,
+            right: 210,
+            bottom: 110,
+        };
+        let wide = area.fitted(3440, 1440);
+        assert_eq!((wide.width(), wide.height()), (200, 84));
+        assert_eq!((wide.left, wide.top), (10, 18));
+        let tall = area.fitted(500, 1000);
+        assert_eq!((tall.width(), tall.height()), (50, 100));
+        // Lo pequeño no se agranda.
+        let small = area.fitted(48, 48);
+        assert_eq!((small.width(), small.height()), (48, 48));
+    }
+
+    #[test]
+    fn finds_titles_under_the_bar() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let free = rect(0, 32, 3440, 1440);
+        assert_eq!(hidden_title(rect(0, 0, 1166, 760), free), Some(32));
+        assert_eq!(hidden_title(rect(0, 20, 1166, 760), free), Some(12));
+        assert_eq!(hidden_title(rect(0, 32, 1166, 760), free), None);
+        // En otro monitor, o entera por encima.
+        assert_eq!(hidden_title(rect(3440, 0, 4000, 700), free), None);
+        assert_eq!(hidden_title(rect(0, -700, 900, -20), free), None);
+    }
+
+    #[test]
+    fn tells_fullscreen_windows() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let screen = rect(0, 0, 3440, 1440);
+        let work = rect(0, 32, 3440, 1440);
+        assert!(is_fullscreen(screen, screen, work, false));
+        // Minecraft, con una ventana normal de 3440x1440 que Windows recorta.
+        let game = rect(-8, -22, 3448, 1438);
+        assert!(is_fullscreen(game, screen, work, false));
+        // Maximizada y respetando la barra.
+        let maximized = rect(-8, 24, 3448, 1448);
+        assert!(!is_fullscreen(maximized, screen, work, true));
+        // Maximizada por debajo de la barra, o sin barra que respetar.
+        let rude = rect(-8, -8, 3448, 1448);
+        assert!(is_fullscreen(rude, screen, work, true));
+        assert!(!is_fullscreen(rude, screen, screen, true));
+        // Grande, pero no entera.
+        assert!(!is_fullscreen(rect(0, 32, 3440, 1440), screen, work, false));
+        assert!(!is_fullscreen(rect(0, 0, 3440, 1400), screen, work, false));
     }
 
     #[test]

@@ -25,10 +25,10 @@ use windows::{
                 GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
                 GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
                 IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
-                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
                 SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE,
                 WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -48,6 +48,9 @@ pub struct Window {
     pub active: bool,
     /// Ocupa su monitor entero, como un juego o un vídeo.
     pub fullscreen: bool,
+    /// Se ha minimizado desde la pantalla completa, como hacen los juegos al
+    /// perder el foco: dejan de dibujar y su miniatura sale negra.
+    pub asleep: bool,
 }
 
 #[derive(Default)]
@@ -85,6 +88,7 @@ impl Tasks {
             minimized,
             active: hwnd == active,
             fullscreen: !minimized && is_fullscreen(hwnd, monitor),
+            asleep: minimized && was_fullscreen(hwnd),
         })
     }
 
@@ -123,6 +127,31 @@ pub fn activate(hwnd: HWND) {
         }
         let _ = SetForegroundWindow(hwnd);
     }
+}
+
+/// La baja sin cambiarle el tamaño.
+pub fn lower(hwnd: HWND, by: i32) {
+    let Some(now) = bounds(hwnd) else {
+        return;
+    };
+    // SAFETY: Sin esperar a la otra aplicación. Si es de un administrador,
+    // Windows no lo permite y se queda donde estaba.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            now.left,
+            now.top + by,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+pub fn is_maximized(hwnd: HWND) -> bool {
+    // SAFETY: Consulta de solo lectura.
+    unsafe { IsZoomed(hwnd) }.as_bool()
 }
 
 pub fn minimize(hwnd: HWND) {
@@ -314,10 +343,22 @@ fn is_fullscreen(hwnd: HWND, monitor: HMONITOR) -> bool {
         // reserva espacio, pero conserva su barra de título.
         let caption = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
         let maximized = caption && IsZoomed(hwnd).as_bool();
-        let (window, screen): (Rect, Rect) =
-            (crate::from_win(rect), crate::from_win(info.rcMonitor));
-        known && !maximized && window.covers(screen)
+        known
+            && blazon_core::is_fullscreen(
+                crate::from_win(rect),
+                crate::from_win(info.rcMonitor),
+                crate::from_win(info.rcWork),
+                maximized,
+            )
     }
+}
+
+/// Una ventana minimizada sin marco ni título vuelve a pantalla completa. Su
+/// tamaño no ayuda: el que guarda Windows es el de antes de ocuparla.
+fn was_fullscreen(hwnd: HWND) -> bool {
+    // SAFETY: Consulta de solo lectura.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_POPUP.0 != 0 && style & WS_CAPTION.0 == 0
 }
 
 fn title(hwnd: HWND) -> String {

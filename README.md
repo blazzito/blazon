@@ -14,7 +14,7 @@ Personaliza el escritorio de Windows 11 entero con una sola app nativa y ligera:
 
 ## Funciones
 
-- **Barra** en lugar de la de Windows. Seis distribuciones (flotante, isla, dock, marco, mínima y clásica), en cualquier borde y en cada monitor. Si prefieres otra cosa, se define módulo a módulo.
+- **Barra** en lugar de la de Windows. Seis distribuciones (flotante, isla, dock, marco, mínima y clásica), en cualquier borde y en cada monitor. Al señalar una aplicación se ven sus ventanas en miniatura. Si prefieres otra cosa, se define módulo a módulo.
 - **Notch**: hora, lo que suena y avisos pendientes por aplicación, aunque tengas Windows en No molestar. Al abrirlo hay controles multimedia, una repisa para dejar archivos a mano y una nota rápida.
 - **Claude en el notch** (opcional). Ver [Claude](#claude).
 - **Buscador**: aplicaciones, calculadora y órdenes propias. Se abre con `Alt+Mayús+Espacio` y, si quieres, con la tecla Windows. También sobre un juego a pantalla completa, con la barra y el notch a la vista.

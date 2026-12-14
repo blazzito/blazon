@@ -188,6 +188,7 @@ pub mod tests {
             minimized: false,
             active: false,
             fullscreen: false,
+            asleep: false,
         }
     }
 

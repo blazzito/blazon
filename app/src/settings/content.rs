@@ -514,6 +514,12 @@ fn system(config: &Config, facts: &Facts) -> Vec<Card> {
         ),
         Row::Note("Mira el teclado: algún juego en línea puede recelar"),
         own(
+            "Miniaturas al señalar una aplicación en la barra",
+            config.previews,
+            "",
+            "previews",
+        ),
+        own(
             "Enseñar el volumen al cambiarlo",
             config.volume.indicator,
             "volume",
