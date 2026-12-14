@@ -18,6 +18,9 @@ pub struct Notch {
     /// siguen en su sitio.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Modelo para las preguntas rápidas: "haiku", "sonnet", "opus" o su nombre
+    /// completo.
+    pub claude_model: String,
     /// Avisos ya vistos, por identidad de aplicación.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub seen: BTreeMap<String, Seen>,
@@ -39,6 +42,7 @@ impl Default for Notch {
             enabled: true,
             note: String::new(),
             files: Vec::new(),
+            claude_model: "haiku".into(),
             seen: BTreeMap::new(),
         }
     }
@@ -68,6 +72,7 @@ mod tests {
             enabled: false,
             note: "leche\npan".into(),
             files: vec![r"D:\Cosas\informe final.pdf".into()],
+            claude_model: "sonnet".into(),
             seen: [("chat!App".to_owned(), Seen { until: 5, badge: 2 })].into(),
         };
         let text = toml::to_string_pretty(&notch).unwrap();

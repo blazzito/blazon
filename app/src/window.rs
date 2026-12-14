@@ -5,6 +5,7 @@ use blazon_core::Rect;
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, POINT, RECT},
+        Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST,
             SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -125,6 +126,16 @@ impl Window {
             )?;
         }
         Ok(())
+    }
+
+    /// Solo existe en esa parte, en sus coordenadas: en el resto, el ratón es
+    /// de lo que haya debajo.
+    pub fn set_shape(&self, part: Rect) {
+        // SAFETY: Ventana propia; Windows se queda con la región.
+        unsafe {
+            let region = CreateRectRgn(part.left, part.top, part.right, part.bottom);
+            SetWindowRgn(self.0, Some(region), false);
+        }
     }
 
     /// Por encima de todo, o detrás de las demás ventanas.

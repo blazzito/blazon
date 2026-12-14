@@ -10,6 +10,8 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+# Con el orden de las claves: se escribe en un archivo del usuario.
+serde_json = { version = "1", features = ["preserve_order"] }
 toml = "1"
 windows = "0.62"
 windows-core = "0.62"

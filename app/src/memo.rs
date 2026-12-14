@@ -51,6 +51,11 @@ impl Memo {
         }
     }
 
+    /// Lo deja en blanco, sin soltar el teclado.
+    pub fn clear(&mut self) {
+        self.input = TextInput::lines("");
+    }
+
     pub fn now(&self) -> &str {
         self.input.text()
     }

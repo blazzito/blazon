@@ -5,6 +5,7 @@
 //! Solo lo despiertan el ratón y los avisos de Windows.
 
 mod face;
+mod talk;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -16,6 +17,7 @@ use blazon_config::{Notch as Saved, Seen, load_notch, save_notch};
 use blazon_win::{
     apps,
     badges::Badge,
+    clipboard,
     drag::{self, Stowed},
     media::Media,
     monitors::Monitor,
@@ -26,6 +28,7 @@ use windows::Win32::{
 };
 
 use crate::{
+    claude::{self, Claude},
     events::{Button, Key, Source},
     log,
     render::Gpu,
@@ -66,6 +69,9 @@ pub struct Content {
     pub unread: Vec<Unread>,
     pub files: Vec<String>,
     pub note: String,
+    pub claude: claude::View,
+    /// Pregunta a medio escribir.
+    pub draft: String,
 }
 
 /// AUMID → identidad abrible y nombre, si la aplicación está instalada.
@@ -73,6 +79,9 @@ type Known = HashMap<String, Option<(String, String)>>;
 
 pub struct Notch {
     face: Option<Face>,
+    claude: Claude,
+    /// Modelo de las preguntas rápidas.
+    model: String,
     content: Content,
     enabled: bool,
     /// El archivo no se entiende: no se escribe encima.
@@ -89,6 +98,8 @@ impl Notch {
     pub fn new(folder: &Path) -> Self {
         let mut notch = Self {
             face: None,
+            claude: Claude::new(),
+            model: String::new(),
             content: Content::default(),
             enabled: false,
             broken: false,
@@ -108,6 +119,7 @@ impl Notch {
                 self.broken = false;
                 self.content.files = saved.files;
                 self.seen = saved.seen;
+                self.model = saved.claude_model;
                 // Lo que se está escribiendo aún no está en el archivo.
                 if !self.is_writing() {
                     self.content.note = saved.note;
@@ -191,7 +203,21 @@ impl Notch {
         let Some(face) = &mut self.face else {
             return Ok(());
         };
+        if face.shows(Tab::Claude) {
+            self.claude.view.news = false;
+        }
+        self.content.claude = self.claude.view.clone();
         face.refresh(gpu, state, &self.content)
+    }
+
+    /// Claude ha dicho algo. Si Claude Code pide permiso, se abre.
+    pub fn hear(&mut self, gpu: &Gpu, state: &State) -> Result<()> {
+        let asked = self.claude.receive(self.face.is_some());
+        self.content.claude = self.claude.view.clone();
+        match &mut self.face {
+            Some(face) if asked => face.summon(gpu, state, &self.content),
+            _ => Ok(()),
+        }
     }
 
     /// Windows ha cambiado los avisos pendientes.
@@ -319,9 +345,7 @@ impl Notch {
             (Button::Left, Some(spot)) => match spot {
                 Spot::Tab(tab) => {
                     face.show(tab);
-                    if tab != Tab::Note {
-                        self.stop_writing();
-                    }
+                    self.stop_writing();
                 }
                 Spot::Clock => return Outcome::Calendar,
                 Spot::App(index) => {
@@ -338,6 +362,16 @@ impl Notch {
                 }
                 Spot::Media(command) => self.media(Request::MediaCommand(command)),
                 Spot::Note => face.write(gpu, &self.content.note, (x, y)),
+                Spot::Question => face.write(gpu, &self.content.draft, (x, y)),
+                Spot::Choice(choice) if face.is_settled() => self.claude.answer(choice),
+                // Acaba de aparecer bajo el puntero: ese clic era para otra cosa.
+                Spot::Choice(_) => {}
+                Spot::Copy => {
+                    if let Err(error) = clipboard::set(face.hwnd(), &self.claude.view.talk.answer) {
+                        log(&format!("no se pudo copiar: {error}"));
+                    }
+                }
+                Spot::Restart => self.claude.restart(),
             },
             _ => {}
         }
@@ -375,7 +409,10 @@ impl Notch {
         if VIRTUAL_KEY(key.code) == VK_ESCAPE {
             self.stop_writing();
         } else if let Some(face) = &mut self.face {
-            face.key(gpu, key);
+            let question = face.key(gpu, key);
+            if let Some(question) = question {
+                self.claude.ask(question, &self.model);
+            }
         }
     }
 
@@ -388,10 +425,14 @@ impl Notch {
     }
 
     fn stop_writing(&mut self) {
-        let note = self.face.as_mut().and_then(Face::stop_writing);
-        if let Some(note) = note.filter(|note| *note != self.content.note) {
-            self.content.note = note;
-            self.save();
+        let written = self.face.as_mut().and_then(Face::stop_writing);
+        match written {
+            Some((Tab::Claude, draft)) => self.content.draft = draft,
+            Some((_, note)) if note != self.content.note => {
+                self.content.note = note;
+                self.save();
+            }
+            _ => {}
         }
     }
 
@@ -420,6 +461,7 @@ impl Notch {
             enabled: self.enabled,
             note: self.content.note.clone(),
             files: self.content.files.clone(),
+            claude_model: self.model.clone(),
             seen: self.seen.clone(),
         };
         if let Err(error) = save_notch(&self.folder, &saved) {

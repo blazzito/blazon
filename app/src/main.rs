@@ -3,6 +3,7 @@
 mod bar;
 mod blur;
 mod catalog;
+mod claude;
 mod clock;
 mod corners;
 mod events;
@@ -92,6 +93,10 @@ fn run() -> Result<()> {
             PostMessageW(Some(controller), events::WM_LAUNCHER, WPARAM(0), LPARAM(0))?;
             Ok(())
         },
+        [claude::hook::FLAG] => {
+            claude::hook::run();
+            Ok(())
+        }
         ["--restore"] => {
             guard::restore();
             Ok(())

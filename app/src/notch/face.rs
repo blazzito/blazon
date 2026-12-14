@@ -1,14 +1,23 @@
 //! La ventana del notch: sitio, apertura y dibujo.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use blazon_config::Style;
 use blazon_core::{Rect, color::Palette, scale};
 use blazon_win::{drag::Door, media::MediaCommand, monitors::Monitor};
-use windows::Win32::Foundation::{HINSTANCE, HWND};
+use windows::Win32::{
+    Foundation::{HINSTANCE, HWND},
+    UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_RETURN},
+};
 
-use super::{Content, Unread};
+use super::{
+    Content, Unread,
+    talk::{Sheet, Talk},
+};
 use crate::{
     NOTCH_CLASS,
+    claude::hook::Choice,
     events::{self, Key},
     log,
     memo::{self, Memo, Page},
@@ -61,10 +70,15 @@ const IDLE: f32 = 0.4;
 const DWELL_MS: u32 = 130;
 const LINGER_MS: u32 = 350;
 const MOVE_MS: u32 = 220;
+/// Lo que espera abierto si se abre solo.
+const SUMMON_MS: u32 = 12_000;
+/// Hasta que una petición lleva este rato a la vista no se puede contestar.
+const SETTLED: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Alerts,
+    Claude,
     Media,
     Shelf,
     Note,
@@ -73,8 +87,11 @@ pub enum Tab {
 const BELL: char = '\u{EA8F}';
 const MUSIC: char = '\u{E8D6}';
 
-const TABS: [(Tab, char); 4] = [
+const SPEECH: char = '\u{E8BD}';
+
+const TABS: [(Tab, char); 5] = [
     (Tab::Alerts, BELL),
+    (Tab::Claude, SPEECH),
     (Tab::Media, MUSIC),
     (Tab::Shelf, '\u{E7B8}'),
     (Tab::Note, '\u{E70B}'),
@@ -88,6 +105,11 @@ pub enum Spot {
     File(usize),
     Media(MediaCommand),
     Note,
+    /// Donde se escribe a Claude.
+    Question,
+    Copy,
+    Restart,
+    Choice(Choice),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +178,10 @@ pub struct Face {
     lined: bool,
     /// Ancho abierto.
     wide: i32,
+    /// La ventana mide siempre lo mismo. Moverla al recogerse haría saltar la
+    /// hora: Windows no lo hace a la vez que cambia el dibujo.
+    frame: Rect,
+    /// La parte que se ve, en la pantalla.
     rect: Rect,
     phase: Phase,
     tab: Tab,
@@ -166,6 +192,10 @@ pub struct Face {
     /// Se arrastran archivos por encima.
     over: bool,
     memo: Option<Memo>,
+    /// La pestaña en la que se escribe.
+    writing: Tab,
+    /// La petición que se ve, y desde cuándo.
+    asked: Option<(u64, Instant)>,
     /// Lo que se ha subido el contenido, en píxeles.
     scroll: i32,
     /// Lo que se puede subir.
@@ -206,6 +236,7 @@ impl Face {
             docked: strip.is_some(),
             lined,
             wide: scale(WIDTH + FLARE * 2, monitor.dpi),
+            frame: rect,
             rect,
             phase: Phase::Resting,
             tab: Tab::Media,
@@ -214,6 +245,8 @@ impl Face {
             pressed: None,
             over: false,
             memo: None,
+            writing: Tab::Note,
+            asked: None,
             scroll: 0,
             hidden: 0,
             follow: false,
@@ -292,17 +325,28 @@ impl Face {
             ),
             Tab::Note => {
                 let memo = self.memo.as_ref();
-                Some(memo::row(memo, &content.note, gpu, self.page(), NOTE_MIN))
+                Some(memo::row(
+                    memo,
+                    &content.note,
+                    gpu,
+                    self.page(gpu),
+                    NOTE_MIN,
+                ))
+            }
+            Tab::Claude => {
+                let memo = self.memo.as_ref();
+                Some(memo::row(memo, &content.draft, gpu, self.page(gpu), 0))
             }
             Tab::Alerts | Tab::Shelf => None,
         }
     }
 
     fn draw_closed(&mut self, gpu: &Gpu, state: &State, content: &Content) -> Result<()> {
-        let line = self.line(gpu, state);
+        let mut line = self.line(gpu, state);
         self.wide = self.open_width(&line);
+        line.shift((self.wide - line.width) / 2);
         self.place(gpu, line.width, self.strip)?;
-        self.spots = self.line_spots(&line);
+        self.spots = self.line_spots(&line, content);
         self.paint(gpu, state, |painter| {
             self.draw_line(painter, state, content, &line)
         })
@@ -319,6 +363,19 @@ impl Face {
         let width = self.open_width(&line);
         self.wide = width;
         line.shift((width - line.width) / 2);
+        let sheet = Sheet {
+            gpu,
+            dpi: self.monitor.dpi,
+            width: self.content_width(),
+        };
+        let (body, talk) = match self.tab {
+            Tab::Claude => {
+                self.notice(content);
+                let talk = Talk::new(sheet, &content.claude, body, self.scroll);
+                (None, Some(talk))
+            }
+            _ => (body, None),
+        };
         let layout = body.map(|row| {
             let cards = vec![card("", 0.0, vec![row])];
             Layout::new(cards, self.content_width(), self.monitor.dpi, FRAME)
@@ -327,11 +384,15 @@ impl Face {
             Tab::Alerts => content.unread.len(),
             _ => content.files.len(),
         };
-        let tall = layout
-            .as_ref()
-            .map_or_else(|| self.tiles_height(tiles), |layout| layout.height);
+        let tall = match (&layout, &talk) {
+            (Some(layout), _) => layout.height,
+            (_, Some(talk)) => talk.height,
+            _ => self.tiles_height(tiles),
+        };
         let visible = tall.clamp(self.px(BODY_MIN), self.px(BODY_MAX));
-        self.hidden = (tall - visible).max(0);
+        // Al contestar un permiso solo se mueve el comando: los botones no.
+        let inner = talk.as_ref().map_or(0, |talk| talk.hidden);
+        self.hidden = (tall - visible).max(inner);
         self.follow_caret(gpu, visible);
         self.scroll = self.scroll.clamp(0, self.hidden);
         self.place(gpu, width, self.strip + visible)?;
@@ -350,11 +411,26 @@ impl Face {
             right: area.right + left,
             bottom: area.bottom - offset,
         };
-        self.spots = self.line_spots(&line);
+        // Lo que se ha subido la pestaña de Claude.
+        let lifted = if inner > 0 { 0 } else { self.scroll };
+        let down = self.strip - lifted;
+        let seen_talk = |area: Rect| Rect {
+            left: area.left + left,
+            top: area.top + down,
+            right: area.right + left,
+            bottom: area.bottom + down,
+        };
+        self.spots = self.line_spots(&line, content);
         for (index, (tab, _)) in TABS.into_iter().enumerate() {
             self.spots.push((self.tab_area(index), Spot::Tab(tab)));
         }
+        if let Some(talk) = &talk {
+            let spots = talk.spots.iter();
+            self.spots
+                .extend(spots.map(|(area, spot)| (seen_talk(*area), *spot)));
+        }
         match &layout {
+            _ if talk.is_some() => {}
             Some(layout) => self.spots.extend(layout.hits.iter().filter_map(|hit| {
                 let spot = match hit.action {
                     HitAction::Run(Command::Media(command)) => Spot::Media(command),
@@ -396,6 +472,12 @@ impl Face {
                 Some(layout) => painter.placed((left, 0), self.scale(), |painter| {
                     layout.draw(gpu, painter, state.skin(), offset, hover)
                 }),
+                None if talk.is_some() => {
+                    painter.placed((left, down), self.scale(), |painter| match &talk {
+                        Some(talk) => talk.draw(sheet, painter, state.skin(), self.hover),
+                        None => Ok(()),
+                    })
+                }
                 None if self.tab == Tab::Alerts => {
                     self.draw_alerts(painter, state, &content.unread, below)
                 }
@@ -439,11 +521,17 @@ impl Face {
         )
     }
 
-    fn line_spots(&self, line: &Line) -> Vec<(Rect, Spot)> {
+    fn line_spots(&self, line: &Line, content: &Content) -> Vec<(Rect, Spot)> {
         let (media, alerts) = self.slots(line);
+        let claude = &content.claude;
+        let first = if claude.news || !claude.asks.is_empty() {
+            Tab::Claude
+        } else {
+            Tab::Media
+        };
         vec![
             (self.upright(line.clock, line.end), Spot::Clock),
-            (media, Spot::Tab(Tab::Media)),
+            (media, Spot::Tab(first)),
             (alerts, Spot::Tab(Tab::Alerts)),
         ]
     }
@@ -474,7 +562,16 @@ impl Face {
             painter.label(symbol, Font::Symbols, area, text, IDLE)
         };
         let playing = content.media.as_ref().filter(|media| media.playing);
+        // Claude pasa por delante de lo que suena.
+        let asks = !content.claude.asks.is_empty();
         match playing.map(|media| &media.cover) {
+            _ if asks => {
+                let pill = centered(media, (self.px(PILL.0), self.px(PILL.1)));
+                let radius = pill.height() as f32 / 2.0;
+                painter.fill(pill, radius, palette.accent, 1.0)?;
+                painter.label("?", Font::Small, pill, palette.background, 1.0)?;
+            }
+            _ if content.claude.news => painter.glyph(SPEECH, media, palette.accent)?,
             Some(Some(image)) => {
                 let side = self.px(COVER);
                 let tint = state.style.tinted.then_some(palette.accent);
@@ -510,7 +607,7 @@ impl Face {
             if !self.docked || self.phase.is_spread() {
                 let area = Rect {
                     top: if self.docked { self.strip } else { 0 },
-                    ..self.whole()
+                    ..self.part()
                 };
                 let shape = (self.px(FLARE) as f32, self.px(ROUND) as f32);
                 let shape = if self.phase.is_spread() {
@@ -678,24 +775,35 @@ impl Face {
         line.width.max(self.px(WIDTH + FLARE * 2))
     }
 
-    /// Centrado en el borde superior.
+    /// Deja a la vista ese tamaño, centrado en el borde superior.
     fn place(&mut self, gpu: &Gpu, width: i32, height: i32) -> Result<()> {
         let screen = self.monitor.rect;
-        let left = screen.left + (screen.width() - width) / 2;
+        let left = screen.left + (screen.width() - self.wide) / 2;
+        let frame = Rect {
+            left,
+            top: screen.top,
+            right: left + self.wide,
+            bottom: screen.top + self.strip + self.px(BODY_MAX),
+        };
+        let left = left + (self.wide - width) / 2;
         let rect = Rect {
             left,
             top: screen.top,
             right: left + width,
             bottom: screen.top + height,
         };
-        if rect != self.rect {
-            self.rect = rect;
-            self.window.set_rect(rect)?;
-            gpu.resize(&mut self.canvas, (width, height))?;
-            // El recorte de la animación era del tamaño anterior.
-            gpu.unveil(&self.canvas)?;
+        if frame == self.frame && rect == self.rect {
+            return Ok(());
         }
-        Ok(())
+        if frame != self.frame {
+            self.frame = frame;
+            self.window.set_rect(frame)?;
+            gpu.resize(&mut self.canvas, (frame.width(), frame.height()))?;
+        }
+        self.rect = rect;
+        self.window.set_shape(self.part());
+        // El recorte de la animación era del tamaño anterior.
+        gpu.unveil(&self.canvas)
     }
 
     fn open(&mut self, gpu: &Gpu, state: &State, content: &Content) -> Result<()> {
@@ -711,9 +819,9 @@ impl Face {
         self.refresh(gpu, state, content)?;
         let from = Rect {
             bottom: before.height(),
-            ..self.whole()
+            ..self.part()
         };
-        gpu.reveal(&self.canvas, from, self.whole(), self.motion())
+        gpu.reveal(&self.canvas, from, self.part(), self.motion())
     }
 
     /// Se recoge en la franja.
@@ -721,9 +829,9 @@ impl Face {
         self.phase = Phase::Closing;
         let small = Rect {
             bottom: self.strip,
-            ..self.whole()
+            ..self.part()
         };
-        gpu.reveal(&self.canvas, self.whole(), small, self.motion())?;
+        gpu.reveal(&self.canvas, self.part(), small, self.motion())?;
         events::schedule_tick(self.hwnd(), MOVE_MS);
         Ok(())
     }
@@ -740,7 +848,7 @@ impl Face {
         match self.phase {
             Phase::Waiting if inside => {
                 // Desde un hueco se abre lo suyo.
-                let (x, y) = (x - self.rect.left, y - self.rect.top);
+                let (x, y) = (x - self.frame.left, y - self.frame.top);
                 if let Some(Spot::Tab(tab)) = self.spot_at(x, y) {
                     self.show(tab);
                 }
@@ -813,6 +921,41 @@ impl Face {
         }
     }
 
+    /// Claude Code pide algo: se abre sin que nadie lo toque y, si nadie hace
+    /// caso, se recoge. A quien está escribiendo no se le molesta.
+    pub fn summon(&mut self, gpu: &Gpu, state: &State, content: &Content) -> Result<()> {
+        if self.covered || self.memo.is_some() {
+            return Ok(());
+        }
+        self.show(Tab::Claude);
+        self.open(gpu, state, content)?;
+        let (x, y) = window::cursor();
+        if !self.rect.contains(x, y) {
+            self.phase = Phase::Leaving;
+            events::schedule_tick(self.hwnd(), SUMMON_MS);
+        }
+        Ok(())
+    }
+
+    pub fn shows(&self, tab: Tab) -> bool {
+        self.phase.is_spread() && self.tab == tab
+    }
+
+    /// Anota desde cuándo se ve la petición.
+    fn notice(&mut self, content: &Content) {
+        let id = content.claude.asks.first().map(|ask| ask.id);
+        if self.asked.map(|(id, _)| id) != id {
+            self.asked = id.map(|id| (id, Instant::now()));
+            self.scroll = 0;
+        }
+    }
+
+    /// La petición lleva un rato a la vista: el clic es para ella.
+    pub fn is_settled(&self) -> bool {
+        self.asked
+            .is_some_and(|(_, since)| since.elapsed() > SETTLED)
+    }
+
     /// Llegan archivos: se abre por la repisa.
     pub fn receive_drag(&mut self, gpu: &Gpu, state: &State, content: &Content) -> Result<()> {
         self.over = true;
@@ -881,9 +1024,14 @@ impl Face {
 
     /// Empieza a escribir, o lleva el cursor a ese punto de la ventana.
     pub fn write(&mut self, gpu: &Gpu, note: &str, (x, y): (i32, i32)) {
-        let page = self.page();
-        let area = self.spots.iter().find(|(_, spot)| *spot == Spot::Note);
+        let page = self.page(gpu);
+        let page_spot = match self.tab {
+            Tab::Claude => Spot::Question,
+            _ => Spot::Note,
+        };
+        let area = self.spots.iter().find(|(_, spot)| *spot == page_spot);
         let Some(&(area, _)) = area else { return };
+        self.writing = self.tab;
         self.memo
             .get_or_insert_with(|| Memo::open(note, &self.window))
             .place(gpu, page, (x - area.left, y - area.top));
@@ -891,40 +1039,68 @@ impl Face {
 
     pub fn text(&mut self, letter: char) {
         self.follow = true;
+        // Con Intro se envía: lo atiende `key`.
+        if self.writing == Tab::Claude && letter == '\r' {
+            return;
+        }
         if let Some(memo) = &mut self.memo {
             memo.text(letter);
         }
     }
 
-    pub fn key(&mut self, gpu: &Gpu, key: Key) {
-        let page = self.page();
+    /// Devuelve la pregunta que se envía.
+    pub fn key(&mut self, gpu: &Gpu, key: Key) -> Option<String> {
+        let page = self.page(gpu);
         self.follow = true;
-        if let Some(memo) = &mut self.memo {
+        let memo = self.memo.as_mut()?;
+        if self.writing != Tab::Claude || VIRTUAL_KEY(key.code) != VK_RETURN {
             memo.key(gpu, page, key);
+            return None;
         }
+        if key.shift {
+            memo.text('\r');
+            return None;
+        }
+        let question = memo.now().trim().to_owned();
+        if question.is_empty() {
+            return None;
+        }
+        memo.clear();
+        Some(question)
     }
 
     /// Devuelve lo escrito, si se estaba escribiendo.
-    pub fn stop_writing(&mut self) -> Option<String> {
+    pub fn stop_writing(&mut self) -> Option<(Tab, String)> {
         let memo = self.memo.take()?;
         let note = memo.now().to_owned();
         memo.close();
-        Some(note)
+        Some((self.writing, note))
     }
 
     fn follow_caret(&mut self, gpu: &Gpu, visible: i32) {
         if !std::mem::take(&mut self.follow) {
             return;
         }
-        if let Some(memo) = &self.memo {
-            let (top, bottom) = memo.line(gpu, self.page());
+        if self.tab == Tab::Claude {
+            // Se escribe arriba del todo.
+            self.scroll = 0;
+        } else if let Some(memo) = &self.memo {
+            let (top, bottom) = memo.line(gpu, self.page(gpu));
             let start = self.px(FIRST_ROW);
             let lowest = start + bottom + self.px(8) - visible;
             self.scroll = self.scroll.min(start + top).max(lowest);
         }
     }
 
-    fn page(&self) -> Page {
+    fn page(&self, gpu: &Gpu) -> Page {
+        if self.tab == Tab::Claude {
+            return Sheet {
+                gpu,
+                dpi: self.monitor.dpi,
+                width: self.content_width(),
+            }
+            .page();
+        }
         Page {
             scale: self.scale(),
             width: self.content_width() - view::sides(self.monitor.dpi, FRAME),
@@ -937,12 +1113,13 @@ impl Face {
         Some(*spot)
     }
 
-    const fn whole(&self) -> Rect {
+    /// Lo que se ve, en las coordenadas de la ventana.
+    const fn part(&self) -> Rect {
         Rect {
-            left: 0,
-            top: 0,
-            right: self.rect.width(),
-            bottom: self.rect.height(),
+            left: self.rect.left - self.frame.left,
+            top: self.rect.top - self.frame.top,
+            right: self.rect.right - self.frame.left,
+            bottom: self.rect.bottom - self.frame.top,
         }
     }
 

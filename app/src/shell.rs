@@ -43,6 +43,7 @@ use crate::{
     bar::{Bar, Place},
     blur::Blur,
     catalog::{Catalog, Choice, Found, Looks},
+    claude::connect,
     clock,
     corners::Corners,
     events::{
@@ -430,6 +431,11 @@ impl Shell {
             }
             Event::Notch => {
                 self.notch.receive();
+                self.notch_changed = true;
+                false
+            }
+            Event::Claude => {
+                self.notch.hear(&self.gpu, &self.state)?;
                 self.notch_changed = true;
                 false
             }
@@ -1441,8 +1447,11 @@ impl Shell {
             Empty,
             Clear,
             Notifications,
+            Claude,
             Off,
         }
+        const CLAUDE: &str = "Avisos de Claude Code aquí";
+        let connected = connect::is_connected();
         let path = file.and_then(|index| self.notch.files().get(index));
         let path = path.cloned();
         let mut entries = Vec::new();
@@ -1465,6 +1474,11 @@ impl Shell {
         entries.extend([
             Entry::Command("Centro de notificaciones".into(), Choice::Notifications),
             Entry::Separator,
+            if connected {
+                Entry::Checked(CLAUDE.into(), Choice::Claude)
+            } else {
+                Entry::Command(CLAUDE.into(), Choice::Claude)
+            },
             Entry::Command("Quitar el notch".into(), Choice::Off),
         ]);
         match (menu::show(hwnd, entries), path) {
@@ -1478,6 +1492,15 @@ impl Shell {
             (Some(Choice::Empty), _) => self.notch.forget(None),
             (Some(Choice::Clear), _) => self.notch.clear_alerts(&self.state, None),
             (Some(Choice::Notifications), _) => keys::notifications(),
+            (Some(Choice::Claude), _) => {
+                if (connected || confirms_claude(hwnd))
+                    && let Err(error) = connect::set(!connected)
+                {
+                    log(&format!("claude code: {error:#}"));
+                    let entries = vec![Entry::Command(format!("No se pudo: {error}"), ())];
+                    menu::show(hwnd, entries);
+                }
+            }
             (Some(Choice::Off), _) => self.toggle_notch()?,
             _ => {}
         }
@@ -2357,6 +2380,16 @@ const fn beside(monitor: Monitor, rect: Rect) -> Anchor {
 fn confirms_reset(hwnd: HWND) -> bool {
     let entries = vec![
         Entry::Command("Perder mis grupos y ordenar de nuevo".into(), true),
+        Entry::Command("Cancelar".into(), false),
+    ];
+    menu::show(hwnd, entries) == Some(true)
+}
+
+/// Cambia la configuración de otro programa: se dice antes.
+fn confirms_claude(hwnd: HWND) -> bool {
+    let label = "Añadir Blazon a la configuración de Claude Code";
+    let entries = vec![
+        Entry::Command(label.into(), true),
         Entry::Command("Cancelar".into(), false),
     ];
     menu::show(hwnd, entries) == Some(true)
