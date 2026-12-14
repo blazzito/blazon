@@ -8,6 +8,12 @@ Customise the whole Windows 11 desktop with a single light, native app: its own 
 
 ![Blazon's settings, with the Vice theme](docs/screenshots/ajustes.png)
 
+| Dark | Light |
+| --- | --- |
+| ![Open notch with a note](docs/screenshots/notch-oscuro.png) | ![Open notch with a note](docs/screenshots/notch-claro.png) |
+| ![Launcher](docs/screenshots/buscador-oscuro.png) | ![Launcher](docs/screenshots/buscador-claro.png) |
+| ![Calendar and system usage](docs/screenshots/calendario-oscuro.png) | ![Calendar and system usage](docs/screenshots/calendario-claro.png) |
+
 ## Features
 
 - **Bar** instead of the Windows taskbar. Six layouts (floating, island, dock, frame, minimal and classic), on any edge of every monitor, or define your own module by module.

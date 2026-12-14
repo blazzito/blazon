@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::Result;
 use blazon_config::{Notch as Saved, Seen, load_notch, save_notch};
+use blazon_core::Rect;
 use blazon_win::{
     apps,
     badges::Badge,
@@ -181,6 +182,10 @@ impl Notch {
 
     pub fn monitor(&self) -> Option<Monitor> {
         self.face.as_ref().map(Face::monitor)
+    }
+
+    pub fn area(&self) -> Option<Rect> {
+        self.face.as_ref().map(Face::area)
     }
 
     /// Hay algo a pantalla completa en su monitor, o ya no. También lo devuelve

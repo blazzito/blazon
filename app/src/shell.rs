@@ -1510,8 +1510,9 @@ impl Shell {
             notch::Outcome::Calendar => {
                 let open = self.panel.as_ref().map(Panel::kind) == Some(Kind::Calendar);
                 self.close_panel()?;
-                if let (false, Some(monitor)) = (open, self.notch.monitor()) {
-                    let place = window::area(hwnd);
+                if let (false, Some(monitor), Some(place)) =
+                    (open, self.notch.monitor(), self.notch.area())
+                {
                     let anchor = Anchor {
                         edge: Edge::Top,
                         bar: place,

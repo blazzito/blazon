@@ -6,6 +6,12 @@ Personaliza el escritorio de Windows 11 entero con una sola app nativa y ligera:
 
 ![Ajustes de Blazon, con el tema Vice](docs/screenshots/ajustes.png)
 
+| Oscuro | Claro |
+| --- | --- |
+| ![Notch abierto con una nota](docs/screenshots/notch-oscuro.png) | ![Notch abierto con una nota](docs/screenshots/notch-claro.png) |
+| ![Buscador](docs/screenshots/buscador-oscuro.png) | ![Buscador](docs/screenshots/buscador-claro.png) |
+| ![Calendario y recursos](docs/screenshots/calendario-oscuro.png) | ![Calendario y recursos](docs/screenshots/calendario-claro.png) |
+
 ## Funciones
 
 - **Barra** en lugar de la de Windows. Seis distribuciones (flotante, isla, dock, marco, mínima y clásica), en cualquier borde y en cada monitor. Si prefieres otra cosa, se define módulo a módulo.

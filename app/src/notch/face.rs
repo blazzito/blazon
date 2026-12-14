@@ -264,6 +264,11 @@ impl Face {
         self.monitor
     }
 
+    /// La parte que se ve, en la pantalla: la ventana es más grande.
+    pub const fn area(&self) -> Rect {
+        self.rect
+    }
+
     pub fn touch(&mut self) {
         self.drawn = None;
     }
