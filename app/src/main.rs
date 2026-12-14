@@ -6,6 +6,7 @@ mod catalog;
 mod claude;
 mod clock;
 mod corners;
+mod docking;
 mod events;
 mod groups;
 mod guard;

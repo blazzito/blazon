@@ -7,8 +7,9 @@ use windows::{
         Foundation::{HINSTANCE, HWND, POINT, RECT},
         Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST,
-            SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW,
+            GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW,
+            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
             WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP,
@@ -103,6 +104,13 @@ impl Window {
         }
     }
 
+    pub fn hide(&self) {
+        // SAFETY: Ventana propia.
+        unsafe {
+            let _ = ShowWindow(self.0, SW_HIDE);
+        }
+    }
+
     /// La muestra y le da el teclado.
     pub fn focus(&self) {
         // SAFETY: Ventana propia.
@@ -140,11 +148,29 @@ impl Window {
 
     /// Por encima de todo, o detrás de las demás ventanas.
     pub fn set_on_top(&self, on_top: bool) -> Result<()> {
-        let order = if on_top { HWND_TOPMOST } else { HWND_BOTTOM };
-        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        // SAFETY: Ventana propia.
-        unsafe { SetWindowPos(self.0, Some(order), 0, 0, 0, 0, keep)? };
+        let place = |order| {
+            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            // SAFETY: Ventana propia.
+            unsafe { SetWindowPos(self.0, Some(order), 0, 0, 0, 0, keep) }
+        };
+        if !on_top {
+            // Si va directa al fondo, Windows puede ignorar después que se le
+            // pida volver arriba, aunque diga que lo ha hecho.
+            place(HWND_NOTOPMOST)?;
+            return Ok(place(HWND_BOTTOM)?);
+        }
+        place(HWND_TOPMOST)?;
+        if !self.is_topmost() {
+            place(HWND_NOTOPMOST)?;
+            place(HWND_TOPMOST)?;
+        }
         Ok(())
+    }
+
+    fn is_topmost(&self) -> bool {
+        // SAFETY: Ventana propia.
+        let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) } as u32;
+        style & WS_EX_TOPMOST.0 != 0
     }
 }
 

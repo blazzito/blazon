@@ -34,6 +34,7 @@ use blazon_win::{
 };
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND},
+    Graphics::Gdi::HMONITOR,
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
     UI::Input::KeyboardAndMouse::{VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP},
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, PostQuitMessage, WHEEL_DELTA},
@@ -46,6 +47,7 @@ use crate::{
     claude::connect,
     clock,
     corners::Corners,
+    docking::Docking,
     events::{
         self, Button, Event, HOTKEY_LAUNCHER, HOTKEY_VOLUME_DOWN, HOTKEY_VOLUME_MUTE,
         HOTKEY_VOLUME_UP, HOTKEY_WINDOWS_KEY, Source, VolumeKey,
@@ -130,6 +132,10 @@ pub struct Shell {
     closing: Option<Closing>,
     /// Ventana que mueve el usuario, por si la suelta en un escritorio.
     held: Option<Held>,
+    docking: Docking,
+    /// Se ha abierto el buscador: barras y notch salen aunque haya algo a
+    /// pantalla completa.
+    peeking: bool,
     /// Aplicación pulsada en una barra y dónde: se arrastra si se mueve.
     lifted: Option<(String, i32, i32)>,
     indicator: Option<Indicator>,
@@ -219,6 +225,8 @@ impl Shell {
             panel: None,
             closing: None,
             held: None,
+            docking: Docking::default(),
+            peeking: false,
             lifted: None,
             indicator: None,
             tray: None,
@@ -271,6 +279,7 @@ impl Shell {
         for event in events {
             changed |= self.react(event)?;
         }
+        self.peek()?;
         if changed {
             for bar in &mut self.bars {
                 bar.refresh(&self.gpu, &self.state)?;
@@ -319,6 +328,7 @@ impl Shell {
                 changed
             }
             Event::Displays => {
+                self.docking.clear();
                 if monitors::all() == self.monitors {
                     for bar in &mut self.bars {
                         bar.reclaim(&self.gpu, &self.state)?;
@@ -335,6 +345,7 @@ impl Shell {
                 false
             }
             Event::Windows => {
+                self.docking.windows_changed();
                 self.widgets.windows_changed();
                 self.widgets_changed = true;
                 self.groups.windows_changed();
@@ -489,6 +500,8 @@ impl Shell {
                 } else if self.notch.has(hwnd) {
                     self.notch.tick(&self.gpu, &self.state)?;
                     self.notch_changed = true;
+                } else if self.docking.has(hwnd) {
+                    self.docking.tick(&self.gpu, &self.state)?;
                 } else if self
                     .indicator
                     .as_ref()
@@ -596,15 +609,18 @@ impl Shell {
                 let known = windows.iter().any(|window| window.hwnd == hwnd);
                 let useful = known && self.state.desktops.count > 1;
                 self.held = useful.then(|| Held::new(hwnd)).flatten();
+                self.docking.grab(hwnd, known && self.config.docking);
                 false
             }
             Event::Carried(hwnd) => {
+                let (x, y) = window::cursor();
+                let over = self.bars.iter().any(|bar| bar.local(x, y).is_some());
+                self.docking
+                    .carry(&self.gpu, self.instance, &self.state, &self.monitors, !over)?;
                 let held = self.held.as_ref().filter(|held| held.hwnd == hwnd);
                 if !held.is_some_and(Held::is_moving) {
                     return Ok(false);
                 }
-                let (x, y) = window::cursor();
-                let over = self.bars.iter().any(|bar| bar.local(x, y).is_some());
                 if !over && !self.state.carrying {
                     return Ok(false);
                 }
@@ -612,6 +628,7 @@ impl Shell {
                 false
             }
             Event::Released(hwnd) => {
+                self.docking.release(&self.gpu, self.instance)?;
                 let held = self.held.take().filter(|held| held.hwnd == hwnd);
                 let target = self.desktop_under_pointer();
                 if let (Some(held), Some(target)) = (held, target)
@@ -1407,8 +1424,45 @@ impl Shell {
 
     fn cover_notch(&mut self) -> Result<()> {
         let monitor = self.notch.monitor();
-        let covered = monitor.is_some_and(|monitor| self.state.is_covered(monitor.handle));
+        let covered = monitor.is_some_and(|monitor| self.is_covered(monitor.handle));
         self.notch.set_covered(covered)
+    }
+
+    fn is_covered(&self, monitor: HMONITOR) -> bool {
+        !self.peeking && self.state.is_covered(monitor)
+    }
+
+    /// Con el buscador abierto se ve todo, también sobre un juego. Dura hasta
+    /// que se termina con lo que se haya abierto desde ahí.
+    fn peek(&mut self) -> Result<()> {
+        let busy = self.panel.is_some() || self.notch.is_writing();
+        let peeking = self.launcher.is_some() || (self.peeking && busy);
+        if std::mem::replace(&mut self.peeking, peeking) != peeking {
+            self.notch_changed = true;
+            self.cover_all()?;
+        }
+        Ok(())
+    }
+
+    /// Barras, esquinas y notch se apartan de lo que está a pantalla completa.
+    fn cover_all(&mut self) -> Result<()> {
+        let covered: Vec<bool> = self
+            .bars
+            .iter()
+            .map(|bar| self.is_covered(bar.monitor()))
+            .collect();
+        for (bar, covered) in self.bars.iter_mut().zip(covered) {
+            bar.set_covered(&self.gpu, &self.state, covered)?;
+        }
+        let covered: Vec<bool> = self
+            .corners
+            .iter()
+            .map(|corners| self.is_covered(corners.monitor()))
+            .collect();
+        for (corners, covered) in self.corners.iter_mut().zip(covered) {
+            corners.set_covered(covered)?;
+        }
+        self.cover_notch()
     }
 
     fn click_notch(&mut self, hwnd: HWND, button: Button, at: (i32, i32)) -> Result<()> {
@@ -2050,14 +2104,7 @@ impl Shell {
             return Ok(false);
         }
         self.dress();
-        for bar in &mut self.bars {
-            let covered = self.state.is_covered(bar.monitor());
-            bar.set_covered(&self.gpu, &self.state, covered)?;
-        }
-        for corners in &mut self.corners {
-            corners.set_covered(self.state.is_covered(corners.monitor()))?;
-        }
-        self.cover_notch()?;
+        self.cover_all()?;
         Ok(true)
     }
 
@@ -2100,6 +2147,9 @@ impl Shell {
         self.close_launcher();
         self.close_panel()?;
         let old = std::mem::replace(&mut self.config, config);
+        if !self.config.docking {
+            self.docking.clear();
+        }
         let new = &self.config;
         // Si las barras siguen siendo las mismas, basta con repintar. El
         // desenfoque, en cambio, se decide al crear cada ventana.
@@ -2214,7 +2264,7 @@ impl Shell {
                     },
                     &self.state,
                 )?;
-                let covered = self.state.is_covered(monitor.handle);
+                let covered = self.is_covered(monitor.handle);
                 bar.set_covered(&self.gpu, &self.state, covered)?;
                 self.bars.push(bar);
             }
@@ -2253,7 +2303,7 @@ impl Shell {
                 bar.opacity(&self.state.style),
             )?;
             corners.draw(&self.gpu, &self.state)?;
-            corners.set_covered(self.state.is_covered(monitor.handle))?;
+            corners.set_covered(self.is_covered(monitor.handle))?;
             corners.show();
             self.corners.push(corners);
         }

@@ -23,6 +23,10 @@ theme = "blazzito"
 # (sin la barra de título) o "none". Al salir vuelven a como estaban.
 # windows = "full"
 
+# Al arrastrar una ventana hacia un lado de otra, se reparten su sitio. Mientras
+# se pulsa Mayúsculas no actúa.
+# docking = true
+
 # [colors]
 # De dónde sale el color: "wallpaper" (el fondo), "windows" (el acento del
 # sistema), un color como "#7aa2f7" o una imagen: 'C:\Fotos\mar.jpg' (con ').

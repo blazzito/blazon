@@ -11,6 +11,7 @@ pub mod desktop_moves;
 pub mod desktops;
 pub mod detached;
 pub mod dialogs;
+pub mod docking;
 pub mod drag;
 pub mod frames;
 pub mod hotkey;

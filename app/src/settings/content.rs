@@ -524,8 +524,14 @@ fn system(config: &Config, facts: &Facts) -> Vec<Card> {
         "Abrir el archivo de configuración",
         Act::EditConfig,
     );
+    let docking = own(
+        "Acoplar al arrastrar una hacia un lado de otra",
+        config.docking,
+        "",
+        "docking",
+    );
     vec![
-        card("Ventanas de otros programas", 0.0, vec![windows]),
+        card("Ventanas de otros programas", 0.0, vec![windows, docking]),
         card("Funcionamiento", 0.0, start),
         card("Avanzado", 0.0, vec![file]),
     ]

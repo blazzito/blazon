@@ -7,6 +7,7 @@ pub mod groups;
 pub mod input;
 pub mod layout;
 pub mod search;
+pub mod tiles;
 pub mod tilt;
 
 /// Rectángulo en píxeles físicos, con origen en el monitor principal.
