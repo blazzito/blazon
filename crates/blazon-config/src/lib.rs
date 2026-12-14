@@ -87,8 +87,11 @@ pub struct Config {
     pub hide_windows_taskbar: bool,
     /// Qué se cambia en las ventanas de otros programas.
     pub windows: WindowFrames,
-    /// Al arrastrar una ventana hacia un lado de otra, se reparten el sitio.
+    /// Al mover una ventana junto a otra se pega a ella o, con Mayúsculas, se
+    /// reparten el sitio.
     pub docking: bool,
+    /// Al abrirse, mira si hay una versión nueva.
+    pub updates: bool,
     /// Lado de la barra principal, si no es el que dice el tema.
     pub position: Position,
     /// Radio de las esquinas redondeadas del área de trabajo.
@@ -364,6 +367,7 @@ impl Default for Config {
             hide_windows_taskbar: true,
             windows: WindowFrames::Full,
             docking: true,
+            updates: true,
             position: Position::Auto,
             corners: 0,
             colors: Colors::default(),

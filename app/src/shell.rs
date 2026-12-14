@@ -61,9 +61,10 @@ use crate::{
     notch::{self, Notch},
     panel::{self, Anchor, Kind, Panel, Target, controls::Sample},
     render::{Family, Gpu},
-    settings::{self, Act, Facts, Settings},
+    settings::{self, Act, Facts, Page, Settings},
     state::State,
     theme::Theme,
+    update::Updates,
     widgets::Widgets,
     window,
 };
@@ -136,6 +137,7 @@ pub struct Shell {
     /// Se ha abierto el buscador: barras y notch salen aunque haya algo a
     /// pantalla completa.
     peeking: bool,
+    updates: Updates,
     /// Aplicación pulsada en una barra y dónde: se arrastra si se mueve.
     lifted: Option<(String, i32, i32)>,
     indicator: Option<Indicator>,
@@ -202,6 +204,7 @@ impl Shell {
             date: String::new(),
             desktops: desktops::read(),
             carrying: false,
+            update: None,
             network: network::read(),
             volume: volume.as_ref().and_then(Volume::level),
             windows: Vec::new(),
@@ -227,6 +230,7 @@ impl Shell {
             held: None,
             docking: Docking::default(),
             peeking: false,
+            updates: Updates::new(),
             lifted: None,
             indicator: None,
             tray: None,
@@ -270,6 +274,9 @@ impl Shell {
         network::watch(events::signal(Source::Network));
         promoted::watch(events::signal(Source::Promoted));
         appearance::watch_wallpaper(events::signal(Source::Wallpaper));
+        if shell.config.updates {
+            shell.updates.check();
+        }
         Ok(shell)
     }
 
@@ -445,6 +452,13 @@ impl Shell {
                 self.notch_changed = true;
                 false
             }
+            Event::Update => {
+                self.updates.receive();
+                let found = self.updates.found().map(|new| new.version.clone());
+                let changed = replace(&mut self.state.update, found);
+                self.update_settings();
+                changed
+            }
             Event::Claude => {
                 self.notch.hear(&self.gpu, &self.state)?;
                 self.notch_changed = true;
@@ -501,7 +515,7 @@ impl Shell {
                     self.notch.tick(&self.gpu, &self.state)?;
                     self.notch_changed = true;
                 } else if self.docking.has(hwnd) {
-                    self.docking.tick(&self.gpu, &self.state)?;
+                    self.docking.tick();
                 } else if self
                     .indicator
                     .as_ref()
@@ -864,6 +878,7 @@ impl Shell {
                 Action::Icon(_) => {}
                 Action::Session => session_menu(hwnd),
                 Action::EditConfig => self.edit_config(),
+                Action::Update => self.open_update()?,
             },
             (Button::Middle, Some(Action::App(app))) => launch(app),
             (Button::Middle, Some(Action::Launcher)) => keys::start_menu(),
@@ -919,6 +934,16 @@ impl Shell {
     }
 
     /// En el monitor del puntero, o donde ya estén.
+    /// Los ajustes, por donde se ven las novedades y se actualiza.
+    fn open_update(&mut self) -> Result<()> {
+        self.open_settings()?;
+        if let Some(settings) = &mut self.settings {
+            settings.turn_to(Page::System);
+            self.settings_changed = true;
+        }
+        Ok(())
+    }
+
     fn open_settings(&mut self) -> Result<()> {
         if self.settings.is_none() {
             let monitor = self
@@ -983,6 +1008,7 @@ impl Shell {
                 .collect(),
             origin: theme_origin(&self.folder, &self.config.theme),
             startup: startup::is_enabled(),
+            update: self.updates.status.clone(),
             text_fonts: fonts(&TEXT_FONTS, &self.config.style.font),
             display_fonts: fonts(&DISPLAY_FONTS, &self.config.style.display),
         }
@@ -1063,6 +1089,14 @@ impl Shell {
                 }
             }
             Act::EditConfig => self.edit_config(),
+            Act::CheckUpdates => {
+                self.updates.check();
+                self.update_settings();
+            }
+            Act::Update => {
+                self.updates.install();
+                self.update_settings();
+            }
             Act::Startup(on) => {
                 if let Err(error) = startup::set(on) {
                     log(&format!("no se pudo cambiar el inicio: {error}"));

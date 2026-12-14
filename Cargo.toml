@@ -3,12 +3,13 @@ resolver = "3"
 members = ["crates/*", "app"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+minisign-verify = "0.2"
 serde = { version = "1", features = ["derive"] }
 # Con el orden de las claves: se escribe en un archivo del usuario.
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -361,6 +361,9 @@ impl Bar {
         if state.warning().is_some() {
             groups[0].push(modules::warning());
         }
+        if state.update.is_some() {
+            groups[0].push(modules::update());
+        }
         groups
     }
 

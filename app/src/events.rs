@@ -108,6 +108,8 @@ pub enum Event {
     Promoted,
     /// Claude ha contestado, o Claude Code pide algo.
     Claude,
+    /// Se sabe si hay una versión nueva, o cómo va.
+    Update,
     /// Ha llegado lo que suena, para el notch.
     Notch,
     /// Se arrastran o se sueltan archivos en el notch.
@@ -183,6 +185,7 @@ pub enum Source {
     Notch,
     Promoted,
     Claude,
+    Update,
 }
 
 thread_local! {
@@ -436,6 +439,7 @@ pub unsafe extern "system" fn controller_proc(
             code if code == Source::Files as usize => push(Event::Files),
             code if code == Source::Desktop as usize => push(Event::Desktop),
             code if code == Source::Claude as usize => push(Event::Claude),
+            code if code == Source::Update as usize => push(Event::Update),
             code if code == Source::Notch as usize => push(Event::Notch),
             code if code == Source::Seed as usize => push(Event::Appearance),
             code if code == Source::Wallpaper as usize => {

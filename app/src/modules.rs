@@ -54,6 +54,8 @@ pub enum Action {
     Clock,
     Session,
     EditConfig,
+    /// Hay una versión nueva.
+    Update,
 }
 
 /// `scope` elige las aplicaciones que se muestran.
@@ -80,6 +82,13 @@ pub fn warning() -> Item {
         content: Content::Warning,
         action: Action::EditConfig,
         active: false,
+    }
+}
+
+pub fn update() -> Item {
+    Item {
+        active: true,
+        ..glyph('\u{E896}', Action::Update)
     }
 }
 

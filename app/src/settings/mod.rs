@@ -37,6 +37,7 @@ use crate::{
     },
     render::{Canvas, Drawing, Font, Gpu, Painter},
     surface::{self, Skin},
+    update::Status,
     window::Window,
 };
 use preview::Scene;
@@ -108,6 +109,8 @@ pub enum Act {
     EditWidgets,
     EditConfig,
     Startup(bool),
+    CheckUpdates,
+    Update,
 }
 
 /// Qué ha pasado con un clic o una tecla.
@@ -126,6 +129,7 @@ pub struct Facts {
     pub layouts: Vec<(String, String)>,
     pub origin: Origin,
     pub startup: bool,
+    pub update: Status,
     pub text_fonts: Vec<String>,
     pub display_fonts: Vec<String>,
 }
@@ -373,6 +377,11 @@ impl Settings {
         content::change(knob, part, self.editing.slot, self.editing.hsv)
     }
 
+    pub fn turn_to(&mut self, page: Page) {
+        self.editing.page = page;
+        self.scroll = 0;
+    }
+
     /// Al soltar el botón izquierdo.
     pub fn click(&mut self, x: i32, y: i32) -> Outcome {
         if self.dragging.take().is_some() {
@@ -396,10 +405,7 @@ impl Settings {
             Some(HitAction::Run(Command::Act(act))) => {
                 self.editing.note = None;
                 match act {
-                    Act::Page(page) => {
-                        self.editing.page = page;
-                        self.scroll = 0;
-                    }
+                    Act::Page(page) => self.turn_to(page),
                     Act::Slot(slot) => {
                         self.editing.slot = slot;
                         self.editing.hsv = content::shown(slot, &self.palette).hsv();

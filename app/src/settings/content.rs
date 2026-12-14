@@ -11,6 +11,7 @@ use crate::panel::{
     content::{Card, Command, Field, Row, card},
     controls::{Chip, Dial, Entry, Swatch},
 };
+use crate::update::{Status, VERSION};
 
 /// Redondez máxima de las esquinas.
 const MAX_RADIUS: f32 = 40.0;
@@ -525,16 +526,63 @@ fn system(config: &Config, facts: &Facts) -> Vec<Card> {
         Act::EditConfig,
     );
     let docking = own(
-        "Acoplar al arrastrar una hacia un lado de otra",
+        "Pegarlas entre sí al moverlas",
         config.docking,
         "",
         "docking",
     );
+    let share = Row::Note("Con Mayúsculas, sobre un lado de otra, se reparten el sitio");
     vec![
-        card("Ventanas de otros programas", 0.0, vec![windows, docking]),
+        card("Versión", 0.0, version(config, &facts.update)),
+        card(
+            "Ventanas de otros programas",
+            0.0,
+            vec![windows, docking, share],
+        ),
         card("Funcionamiento", 0.0, start),
         card("Avanzado", 0.0, vec![file]),
     ]
+}
+
+fn version(config: &Config, update: &Status) -> Vec<Row> {
+    let mut rows = vec![paragraph(&format!("Blazon {VERSION}"))];
+    let again = || button('\u{E72C}', "Buscar actualizaciones", Act::CheckUpdates);
+    match update {
+        Status::Unknown => rows.push(again()),
+        Status::Checking => rows.push(Row::Note("Buscando…")),
+        Status::Current => rows.extend([Row::Note("Tienes la última versión"), again()]),
+        Status::Failed(what) => rows.extend([Row::Note(what), again()]),
+        Status::Found(release) | Status::Installing(release) => {
+            let news = format!("Novedades de la {}:\n{}", release.version, release.notes);
+            rows.push(paragraph(&news));
+            rows.push(if matches!(update, Status::Installing(_)) {
+                Row::Note("Descargando. Blazon se cerrará y volverá a abrirse")
+            } else {
+                let name = format!("Actualizar a la {}", release.version);
+                button('\u{E896}', &name, Act::Update)
+            });
+        }
+    }
+    rows.push(Row::Switch {
+        name: "Buscar una versión nueva al abrirse",
+        on: config.updates,
+        act: Act::Set(Change::own("", "updates", !config.updates)),
+    });
+    rows
+}
+
+/// Texto que puede ocupar varias líneas.
+fn paragraph(text: &str) -> Row {
+    /// Letras que caben en una línea, por lo bajo, y alto de cada una.
+    const LETTERS: usize = 50;
+    const LINE: i32 = 20;
+    let lines = text.lines().map(|line| line.chars().count() / LETTERS + 1);
+    Row::Memo {
+        text: text.to_owned(),
+        height: lines.sum::<usize>() as i32 * LINE + 8,
+        caret: None,
+        selected: false,
+    }
 }
 
 /// Dónde está un ajuste, de 0 a 1. Los de color se enseñan aparte.

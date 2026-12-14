@@ -15,6 +15,7 @@ pub mod docking;
 pub mod drag;
 pub mod frames;
 pub mod hotkey;
+pub mod http;
 pub mod keys;
 pub mod media;
 pub mod mixer;

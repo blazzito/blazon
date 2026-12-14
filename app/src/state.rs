@@ -20,6 +20,8 @@ pub struct State {
     pub desktops: Desktops,
     /// Se arrastra una ventana o un icono: los escritorios se agrandan.
     pub carrying: bool,
+    /// La versión nueva que se puede instalar.
+    pub update: Option<String>,
     pub network: Network,
     pub volume: Option<Level>,
     pub windows: Vec<Window>,
@@ -200,6 +202,7 @@ pub mod tests {
                 current: 0,
             },
             carrying: false,
+            update: None,
             network: Network::Offline,
             volume: None,
             windows: Vec::new(),

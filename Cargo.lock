@@ -10,13 +10,14 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "blazon"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "blazon-config",
  "blazon-core",
  "blazon-win",
  "embed-resource",
+ "minisign-verify",
  "serde_json",
  "windows",
  "windows-numerics",
@@ -24,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "blazon-config"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "blazon-core",
  "serde",
@@ -33,11 +34,11 @@ dependencies = [
 
 [[package]]
 name = "blazon-core"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "blazon-win"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "blazon-core",
  "windows",
@@ -125,6 +126,12 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "minisign-verify"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f9645cb765ea72b8111f36c522475d2daa0d22c957a9826437e97534bc4e9e"
 
 [[package]]
 name = "proc-macro2"

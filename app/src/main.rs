@@ -25,6 +25,7 @@ mod shell;
 mod state;
 mod surface;
 mod theme;
+mod update;
 mod widgets;
 mod window;
 mod worker;
@@ -96,6 +97,14 @@ fn run() -> Result<()> {
         },
         [claude::hook::FLAG] => {
             claude::hook::run();
+            Ok(())
+        }
+        // Lo usa el desinstalador: quita lo que apunta a Blazon fuera de su carpeta.
+        ["--forget"] => {
+            let _ = blazon_win::startup::set(false);
+            if claude::connect::is_connected() {
+                claude::connect::set(false)?;
+            }
             Ok(())
         }
         ["--restore"] => {

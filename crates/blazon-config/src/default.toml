@@ -23,9 +23,12 @@ theme = "blazzito"
 # (sin la barra de título) o "none". Al salir vuelven a como estaban.
 # windows = "full"
 
-# Al arrastrar una ventana hacia un lado de otra, se reparten su sitio. Mientras
-# se pulsa Mayúsculas no actúa.
+# Al mover una ventana junto a otra, se pega a su borde. Con Mayúsculas, sobre un
+# lado de otra, se reparten el sitio de esta.
 # docking = true
+
+# Al abrirse, mira en GitHub si hay una versión nueva. Nunca se instala sola.
+# updates = true
 
 # [colors]
 # De dónde sale el color: "wallpaper" (el fondo), "windows" (el acento del

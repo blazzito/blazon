@@ -6,6 +6,7 @@ pub mod color;
 pub mod groups;
 pub mod input;
 pub mod layout;
+pub mod magnet;
 pub mod search;
 pub mod tiles;
 pub mod tilt;

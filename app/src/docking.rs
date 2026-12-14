@@ -1,8 +1,9 @@
-//! Acople de ventanas: al arrastrar una hacia un lado de otra, se reparten el
-//! sitio de esta.
+//! Acople de ventanas, al arrastrarlas. Cerca del borde de otra, se pega a él.
+//! Con Mayúsculas, sobre un lado de otra, se reparten el sitio de esta.
 //!
-//! Solo actúa cuando el usuario mueve una ventana. Con Mayúsculas no hace nada:
-//! es de FancyZones; tampoco junto al borde de la pantalla, que es de Windows.
+//! Solo actúa cuando el usuario mueve una ventana, y al soltarla: mientras la
+//! mueve la coloca su programa, y tirarían los dos. Junto al borde de la
+//! pantalla no hace nada, que ahí acopla Windows.
 
 use std::{
     collections::HashMap,
@@ -11,7 +12,7 @@ use std::{
 
 use anyhow::Result;
 use blazon_core::{
-    Edge, Rect, scale,
+    Edge, Rect, magnet, scale,
     tiles::{self, Tile, Tiles},
 };
 use blazon_win::{
@@ -28,12 +29,13 @@ use crate::{
 };
 
 /// La parte de cada lado en la que se acopla, y lo más que mide.
-const BAND: f32 = 0.2;
-const BAND_MAX: i32 = 200;
+const BAND: f32 = 0.35;
+const BAND_MAX: i32 = 500;
 /// Junto al borde de la pantalla acopla Windows.
 const SCREEN_EDGE: i32 = 24;
-/// Pasar de largo no enseña nada.
-const DWELL_MS: u32 = 220;
+/// A esta distancia se pega a otra ventana, y lo que mide la línea que lo dice.
+const REACH: i32 = 16;
+const LINE: i32 = 4;
 /// Lo que hay que mover una ventana acoplada para sacarla.
 const LOOSE: i32 = 24;
 /// Entre un ajuste y el siguiente mientras se mueve el borde común.
@@ -45,15 +47,25 @@ const TOLERANCE: i32 = 48;
 const RADIUS: i32 = 10;
 const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
 
+/// Lo que pasará al soltarla.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Aim {
-    target: Tile,
-    edge: Edge,
-    /// El sitio de la ventana de debajo.
-    area: Rect,
-    /// Lo que le tocará a la que se arrastra.
-    place: Rect,
-    monitor: Monitor,
+    plan: Plan,
+    /// Lo que se enseña.
+    mark: Rect,
+    dpi: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Plan {
+    /// Se reparte con `target` su sitio, que es `area`.
+    Share {
+        target: Tile,
+        edge: Edge,
+        area: Rect,
+    },
+    /// Se queda ahí, pegada a otra.
+    Stick(Rect),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +105,6 @@ pub struct Docking {
     /// El tamaño de antes de acoplarlas.
     sizes: HashMap<isize, (i32, i32)>,
     held: Option<Held>,
-    aim: Option<Aim>,
     guide: Option<Guide>,
     /// Comprobaciones que faltan tras recolocarlas.
     checks: u8,
@@ -112,7 +123,6 @@ impl Docking {
 
     pub fn grab(&mut self, hwnd: HWND, enabled: bool) {
         self.held = None;
-        self.aim = None;
         if !enabled && self.group_of(id(hwnd)).is_none() {
             return;
         }
@@ -158,7 +168,13 @@ impl Docking {
             }
             Action::Moving => {
                 self.loosen(gpu, instance, now)?;
-                let aim = self.look(state, monitors).filter(|_| free);
+                let aim = if !free {
+                    None
+                } else if is_shift_down() {
+                    self.share(state, monitors)
+                } else {
+                    self.touch(state, monitors, now)
+                };
                 self.point(gpu, instance, state, aim)
             }
         }
@@ -166,8 +182,7 @@ impl Docking {
 
     /// La suelta.
     pub fn release(&mut self, gpu: &Gpu, instance: HINSTANCE) -> Result<()> {
-        let shown = self.guide.as_ref().and_then(|guide| guide.shown);
-        let aim = shown.filter(|_| !is_shift_down());
+        let aim = self.guide.as_ref().and_then(|guide| guide.shown);
         self.hide();
         let now = self.held.as_ref().and_then(|held| place(held.hwnd));
         if let (Some(Action::Resizing), Some(now)) =
@@ -192,35 +207,39 @@ impl Docking {
             }
             return Ok(());
         };
+        let (target, edge, area) = match aim.plan {
+            Plan::Share { target, edge, area } => (target, edge, area),
+            Plan::Stick(place) => {
+                put(held.hwnd, place);
+                return Ok(());
+            }
+        };
         let Some(Some(tile)) = held.tile else {
             return Ok(());
         };
-        let index = self.group_of(aim.target.id).unwrap_or_else(|| {
-            self.groups.push(Tiles::new(aim.area, aim.target));
+        let index = self.group_of(target.id).unwrap_or_else(|| {
+            self.groups.push(Tiles::new(area, target));
             self.groups.len() - 1
         });
-        if self.groups[index].dock(aim.target.id, tile, aim.edge) {
+        if self.groups[index].dock(target.id, tile, edge) {
             let size = (held.start.width(), held.start.height());
             // Si ya estaba acoplada, vale el de antes.
             self.sizes.entry(tile.id).or_insert(size);
-            self.arrange(None, Some(aim.target.id));
+            self.arrange(None, Some(target.id));
             self.check_later(gpu, instance)?;
         }
         self.tidy();
         Ok(())
     }
 
-    /// Ha pasado la espera para enseñar la guía, o toca comprobar que cada
-    /// ventana está en su sitio.
-    pub fn tick(&mut self, gpu: &Gpu, state: &State) -> Result<()> {
+    /// Toca comprobar que cada ventana está en su sitio. También corrige a
+    /// FancyZones, que con Mayúsculas la pone a la vez en una de sus zonas.
+    pub fn tick(&mut self) {
         if let Some(guide) = &self.guide {
             events::stop_tick(guide.window.hwnd());
         }
-        if let Some(aim) = self.aim {
-            return self.show(gpu, state, aim);
-        }
         if self.checks == 0 {
-            return Ok(());
+            return;
         }
         self.checks -= 1;
         if self.checks == 0 {
@@ -231,7 +250,6 @@ impl Docking {
             self.arrange(None, None);
             events::schedule_tick(guide.window.hwnd(), SETTLE_MS);
         }
-        Ok(())
     }
 
     /// Alguna ventana se ha cerrado, se ha minimizado o la ha movido otro.
@@ -367,19 +385,10 @@ impl Docking {
     }
 
     /// Sobre qué lado de qué ventana está el puntero.
-    fn look(&mut self, state: &State, monitors: &[Monitor]) -> Option<Aim> {
+    fn share(&mut self, state: &State, monitors: &[Monitor]) -> Option<Aim> {
         let held = self.held.as_mut()?;
-        if is_shift_down() {
-            return None;
-        }
         let (x, y) = window::cursor();
-        let monitor = *monitors
-            .iter()
-            .find(|monitor| monitor.rect.contains(x, y))?;
-        let margin = scale(SCREEN_EDGE, monitor.dpi);
-        if !monitor.rect.inset(margin).contains(x, y) {
-            return None;
-        }
+        let dpi = screen(monitors, (x, y))?.dpi;
         let mut windows = state.windows.iter();
         let (below, frame) = windows.find_map(|window| {
             let useful = window.hwnd != held.hwnd && !window.minimized;
@@ -389,7 +398,7 @@ impl Docking {
         if below.fullscreen {
             return None;
         }
-        let edge = nearest(frame, (x, y), scale(BAND_MAX, monitor.dpi))?;
+        let edge = nearest(frame, (x, y), scale(BAND_MAX, dpi))?;
         let tile = (*held.tile.get_or_insert_with(|| measure(held.hwnd)))?;
         let target = match held.below {
             Some((hwnd, tile)) if hwnd == below.hwnd => tile,
@@ -404,15 +413,43 @@ impl Docking {
         let area = area.unwrap_or(frame);
         let place = tiles::half(area, target, tile, edge)?;
         Some(Aim {
-            target,
-            edge,
-            area,
-            place,
-            monitor,
+            plan: Plan::Share { target, edge, area },
+            mark: place.inset(scale(6, dpi)),
+            dpi,
         })
     }
 
-    /// Enseña la guía tras una espera; si ya se ve, la lleva enseguida.
+    /// A qué borde se pegaría si se soltara ahora.
+    fn touch(&self, state: &State, monitors: &[Monitor], now: Rect) -> Option<Aim> {
+        let held = self.held.as_ref()?;
+        // Al sacarla de un acople recupera su tamaño: no se sabe dónde caerá.
+        if held.loosened || self.group_of(id(held.hwnd)).is_some() {
+            return None;
+        }
+        let dpi = screen(monitors, window::cursor())?.dpi;
+        let windows = state.windows.iter();
+        let others: Vec<Rect> = windows
+            .filter(|window| window.hwnd != held.hwnd && !window.minimized)
+            .filter_map(|window| place(window.hwnd))
+            .collect();
+        let found = magnet::stick(now, &others, scale(REACH, dpi))?;
+        let half = scale(LINE, dpi) / 2;
+        let mark = if found.line.width() == 0 {
+            Rect {
+                left: found.line.left - half,
+                right: found.line.right + half,
+                ..found.line
+            }
+        } else {
+            found.line.inset_vertical(-half)
+        };
+        Some(Aim {
+            plan: Plan::Stick(found.place),
+            mark,
+            dpi,
+        })
+    }
+
     fn point(
         &mut self,
         gpu: &Gpu,
@@ -420,20 +457,17 @@ impl Docking {
         state: &State,
         aim: Option<Aim>,
     ) -> Result<()> {
-        if aim == self.aim {
-            return Ok(());
-        }
-        self.aim = aim;
         let Some(aim) = aim else {
             self.hide();
             return Ok(());
         };
         let guide = self.ensure_guide(gpu, instance)?;
-        if guide.shown.is_some() {
-            return self.show(gpu, state, aim);
+        let shown = guide.shown.replace(aim);
+        // Al pegarse, la línea es la misma aunque la ventana se mueva.
+        if shown.is_some_and(|old| old.mark == aim.mark) {
+            return Ok(());
         }
-        events::schedule_tick(guide.window.hwnd(), DWELL_MS);
-        Ok(())
+        guide.show(gpu, state, aim)
     }
 
     fn ensure_guide(&mut self, gpu: &Gpu, instance: HINSTANCE) -> Result<&mut Guide> {
@@ -457,45 +491,11 @@ impl Docking {
         Ok(self.guide.insert(guide))
     }
 
-    fn show(&mut self, gpu: &Gpu, state: &State, aim: Aim) -> Result<()> {
-        let Some(guide) = &mut self.guide else {
-            return Ok(());
-        };
-        let dpi = aim.monitor.dpi;
-        let place = aim.place.inset(scale(6, dpi));
-        let size = (place.width(), place.height());
-        guide.window.set_rect(place)?;
-        gpu.resize(&mut guide.canvas, size)?;
-        let whole = Rect {
-            left: 0,
-            top: 0,
-            right: size.0,
-            bottom: size.1,
-        };
-        let (palette, style) = (&state.palette, &state.style);
-        let radius = if style.brackets {
-            0.0
-        } else {
-            scale(RADIUS, dpi) as f32
-        };
-        let end = palette.second.unwrap_or(palette.accent);
-        gpu.draw(&guide.canvas, dpi as f32 / 96.0, |painter| {
-            let stops = [(0.0, palette.accent, 0.30), (1.0, end, 0.30)];
-            painter.gradient_along(whole, radius, &stops)?;
-            painter.outline_fading(whole, radius, (palette.accent, end), (1.0, 1.0))
-        })?;
-        guide.window.show();
-        guide.shown = Some(aim);
-        Ok(())
-    }
-
     fn hide(&mut self) {
-        self.aim = None;
-        if let Some(guide) = &mut self.guide {
-            events::stop_tick(guide.window.hwnd());
-            if guide.shown.take().is_some() {
-                guide.window.hide();
-            }
+        if let Some(guide) = &mut self.guide
+            && guide.shown.take().is_some()
+        {
+            guide.window.hide();
         }
     }
 
@@ -505,6 +505,47 @@ impl Docking {
         events::schedule_tick(guide.window.hwnd(), SETTLE_MS);
         Ok(())
     }
+}
+
+impl Guide {
+    fn show(&mut self, gpu: &Gpu, state: &State, aim: Aim) -> Result<()> {
+        let mark = aim.mark;
+        let size = (mark.width(), mark.height());
+        self.window.set_rect(mark)?;
+        gpu.resize(&mut self.canvas, size)?;
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: size.0,
+            bottom: size.1,
+        };
+        let (palette, style) = (&state.palette, &state.style);
+        let end = palette.second.unwrap_or(palette.accent);
+        gpu.draw(&self.canvas, aim.dpi as f32 / 96.0, |painter| {
+            if let Plan::Stick(_) = aim.plan {
+                let radius = size.0.min(size.1) as f32 / 2.0;
+                return painter.fill(whole, radius, palette.accent, 1.0);
+            }
+            let radius = if style.brackets {
+                0.0
+            } else {
+                scale(RADIUS, aim.dpi) as f32
+            };
+            let stops = [(0.0, palette.accent, 0.30), (1.0, end, 0.30)];
+            painter.gradient_along(whole, radius, &stops)?;
+            painter.outline_fading(whole, radius, (palette.accent, end), (1.0, 1.0))
+        })?;
+        self.window.show();
+        Ok(())
+    }
+}
+
+/// El monitor del puntero, si no está junto a su borde.
+fn screen(monitors: &[Monitor], (x, y): (i32, i32)) -> Option<Monitor> {
+    let mut monitors = monitors.iter();
+    let monitor = *monitors.find(|monitor| monitor.rect.contains(x, y))?;
+    let inside = monitor.rect.inset(scale(SCREEN_EDGE, monitor.dpi));
+    inside.contains(x, y).then_some(monitor)
 }
 
 /// El lado más cercano al puntero, si está junto a alguno.

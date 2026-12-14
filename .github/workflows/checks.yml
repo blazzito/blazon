@@ -1,0 +1,53 @@
+# Comprobaciones de cada push y pull request: lo mismo que se corre a mano
+# antes de publicar (ver README, "Compilar desde el código"). No prueba la
+# barra ni las ventanas: eso necesita un escritorio de verdad.
+name: Comprobaciones
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Solo lectura del repositorio: no publica ni escribe nada.
+permissions:
+  contents: read
+
+# En un pull request, un push nuevo cancela la pasada anterior. En main no:
+# cada commit termina su pasada (y guarda la caché para la siguiente).
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Formato
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Pruebas
+        run: cargo test --workspace --locked
+
+      - name: Auditoría de dependencias
+        run: |
+          cargo audit
+          cargo deny check

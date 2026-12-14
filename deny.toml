@@ -1,0 +1,42 @@
+# cargo deny check (antes de cada release): vulnerabilidades, licencias,
+# dependencias prohibidas y de dónde vienen los paquetes.
+# Blazon solo existe para Windows: se revisa el árbol de ese destino.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Vulnerabilidades conocidas (RustSec): siempre error.
+# Excepciones justificadas, si hacen falta, en `ignore`.
+ignore = []
+
+[licenses]
+# Solo licencias permisivas, más MPL-2.0 (copyleft por archivo: obliga a
+# publicar cambios a esos archivos, y Blazon no los modifica).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+# El propio Blazon (publish = false) no se revisa como dependencia.
+ignore = true
+
+[bans]
+# Alguna librería puede venir en dos versiones:
+# se avisa, pero no se puede corregir desde aquí.
+multiple-versions = "warn"
+wildcards = "deny"
+# Los paquetes propios se enlazan por carpeta, sin versión.
+allow-wildcard-paths = true
+
+[sources]
+# Solo crates.io: nada de registros ni repositorios git desconocidos.
+unknown-registry = "deny"
+unknown-git = "deny"
