@@ -1,5 +1,7 @@
 //! Ventanas de Blazon: sin marco y con transparencia propia.
 
+use std::cell::Cell;
+
 use anyhow::Result;
 use blazon_core::Rect;
 use windows::{
@@ -18,6 +20,16 @@ use windows::{
     },
     core::{PCWSTR, w},
 };
+
+thread_local! {
+    static LAYERING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Es Blazon quien está cambiando de capa una ventana, y no Windows al
+/// activarla. `SetWindowPos` avisa a la ventana antes de volver.
+pub fn is_layering() -> bool {
+    LAYERING.get()
+}
 
 /// Se destruye al soltarla; antes hay que soltar lo que se dibuja en ella.
 pub struct Window(HWND);
@@ -150,8 +162,11 @@ impl Window {
     pub fn set_on_top(&self, on_top: bool) -> Result<()> {
         let place = |order| {
             let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            LAYERING.set(true);
             // SAFETY: Ventana propia.
-            unsafe { SetWindowPos(self.0, Some(order), 0, 0, 0, 0, keep) }
+            let placed = unsafe { SetWindowPos(self.0, Some(order), 0, 0, 0, 0, keep) };
+            LAYERING.set(false);
+            placed
         };
         if !on_top {
             // Si va directa al fondo, Windows puede ignorar después que se le
