@@ -1,5 +1,10 @@
 # Novedades
 
+## 0.1.2
+
+- La barra vuelve a ser el tope de las ventanas maximizadas cuando Windows olvida el espacio que tiene reservado, algo que puede pasar con un juego abierto. Las que ya habían quedado debajo se recolocan solas.
+- Las ventanas que insisten en abrirse con el título debajo de la barra, como las de Brave, ahora bajan siempre, no solo la primera vez. También con la barra separada del borde.
+
 ## 0.1.1
 
 - **Miniaturas en la barra**: al señalar una aplicación abierta se ven sus ventanas en vivo, una por cada una. Desde ahí se cambia a ellas o se cierran. Se puede apagar en Ajustes > Sistema. De los juegos que se minimizan al salir de la pantalla completa se ve el icono.

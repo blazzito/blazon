@@ -149,6 +149,27 @@ pub fn lower(hwnd: HWND, by: i32) {
     }
 }
 
+/// Coloca una ventana maximizada en `free`. Sus bordes siguen sobresaliendo de
+/// la pantalla, como los deja Windows.
+pub fn refit(hwnd: HWND, screen: Rect, free: Rect) {
+    let Some(now) = bounds(hwnd) else {
+        return;
+    };
+    let to = blazon_core::refitted(now, screen, free);
+    // SAFETY: Igual que en `lower`.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            to.left,
+            to.top,
+            to.width(),
+            to.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
 pub fn is_maximized(hwnd: HWND) -> bool {
     // SAFETY: Consulta de solo lectura.
     unsafe { IsZoomed(hwnd) }.as_bool()

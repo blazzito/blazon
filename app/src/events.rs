@@ -25,9 +25,9 @@ use windows::Win32::{
             EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
             EndMenu, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
             HTCLIENT, KillTimer, MA_NOACTIVATE, PostMessageW, PostQuitMessage,
-            RegisterShellHookWindow, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
-            SetTimer, SetWindowPos, WA_INACTIVE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
-            WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+            RegisterShellHookWindow, RegisterWindowMessageW, SPI_SETWORKAREA, SWP_NOACTIVATE,
+            SWP_NOZORDER, SetTimer, SetWindowPos, WA_INACTIVE, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
+            WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
             WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
             WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
             WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -453,6 +453,10 @@ pub unsafe extern "system" fn controller_proc(
             LRESULT(1)
         }
         WM_DISPLAYCHANGE => push(Event::Displays),
+        WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETWORKAREA.0 => {
+            windows_may_have_changed();
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             set_timer(hwnd, TIMER_APPEARANCE, APPEARANCE_SETTLE_MS);
             LRESULT(0)

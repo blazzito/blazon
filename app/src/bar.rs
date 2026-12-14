@@ -3,7 +3,10 @@
 use anyhow::Result;
 use blazon_config::{Bar as BarConfig, Mode, Style, Tasks, Visibility};
 use blazon_core::{Edge, Rect, layout, scale};
-use blazon_win::{appbar::AppBar, monitors::Monitor};
+use blazon_win::{
+    appbar::AppBar,
+    monitors::{self, Monitor},
+};
 use windows::{
     Graphics::SizeInt32,
     Win32::{
@@ -164,6 +167,14 @@ impl Bar {
         }
         self.strip = strip;
         self.refresh(gpu, state)
+    }
+
+    /// Windows ha dejado de respetar su sitio: las ventanas maximizadas
+    /// quedarían debajo.
+    pub fn is_forgotten(&self) -> bool {
+        self.config.visibility == Visibility::Always
+            && monitors::work_area(self.monitor.handle)
+                .is_some_and(|free| free.intersects(self.strip))
     }
 
     /// Reserva de nuevo el espacio, por si Windows lo ha olvidado.
@@ -666,6 +677,11 @@ impl Bar {
     pub fn docked_strip(&self) -> Option<(Edge, Rect)> {
         let fixed = self.config.mode == Mode::Docked && !self.autohides();
         fixed.then(|| (self.edge(), self.strip))
+    }
+
+    /// El sitio que ocupa siempre, pegada al borde o separada de él.
+    pub fn reserved_strip(&self) -> Option<(Edge, Rect)> {
+        (!self.autohides()).then(|| (self.edge(), self.strip))
     }
 
     /// Sin el desenfoque que pide el tema, un fondo muy transparente no se

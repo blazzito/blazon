@@ -7,7 +7,7 @@ use blazon_core::{Rect, tiles::Tile};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON, VK_SHIFT},
         WindowsAndMessaging::{
             GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
             IsWindowVisible, IsZoomed, MINMAXINFO, SM_CXMINTRACK, SM_CYMINTRACK, SMTO_ABORTIFHUNG,
@@ -162,6 +162,15 @@ pub fn put(hwnd: HWND, to: Rect) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
+}
+
+/// Hay un botón del ratón pulsado ahora mismo.
+pub fn is_button_down() -> bool {
+    // Cualquiera de los dos: pueden estar cambiados para zurdos.
+    // SAFETY: Consulta de solo lectura.
+    [VK_LBUTTON, VK_RBUTTON]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
 /// Mayúsculas está pulsada ahora mismo.

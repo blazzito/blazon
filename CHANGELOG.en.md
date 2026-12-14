@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- The bar is again the limit for maximized windows when Windows forgets the space reserved for it, which can happen while a game is open. Windows that had already ended up underneath are put back in place.
+- Windows that keep opening with their title under the bar, such as Brave's, now always move down, not just the first time. This also works when the bar is detached from the edge.
+
 ## 0.1.1
 
 - **Taskbar previews**: pointing at an open app shows its windows live, one preview each. Switch to them or close them from there. Can be turned off in Ajustes > Sistema (Settings > System). Games that minimize when they leave full screen show their icon.

@@ -100,6 +100,15 @@ impl Rect {
             && other.top < self.bottom
     }
 
+    pub fn intersection(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
     pub const fn inset_vertical(self, by: i32) -> Self {
         Self {
             top: self.top + by,
@@ -146,6 +155,17 @@ pub const fn hidden_title(window: Rect, free: Rect) -> Option<i32> {
         Some(free.top - window.top)
     } else {
         None
+    }
+}
+
+/// Dónde queda en `free` una ventana que se maximizó en toda la pantalla: lo
+/// que sobresalía por cada lado sigue sobresaliendo.
+pub fn refitted(window: Rect, screen: Rect, free: Rect) -> Rect {
+    Rect {
+        left: free.left - (screen.left - window.left).max(0),
+        top: free.top - (screen.top - window.top).max(0),
+        right: free.right + (window.right - screen.right).max(0),
+        bottom: free.bottom + (window.bottom - screen.bottom).max(0),
     }
 }
 
@@ -354,6 +374,11 @@ mod tests {
         // Grande, pero no entera.
         assert!(!is_fullscreen(rect(0, 32, 3440, 1440), screen, work, false));
         assert!(!is_fullscreen(rect(0, 0, 3440, 1400), screen, work, false));
+
+        // Maximizada cuando no había sitio reservado.
+        let fitted = refitted(rect(-8, -8, 3448, 1448), screen, work);
+        assert_eq!(fitted, rect(-8, 24, 3448, 1448));
+        assert!(!is_fullscreen(fitted, screen, work, true));
     }
 
     #[test]

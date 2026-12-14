@@ -134,9 +134,11 @@ pub struct Shell {
     /// Miniaturas de la aplicación señalada en una barra.
     preview: Option<Preview>,
     preview_changed: bool,
-    /// Ventanas que se han sacado de debajo de una barra, y dónde estaban. Si
-    /// una vuelve al mismo sitio es que lo quiere: no se insiste.
-    rescued: HashMap<isize, Rect>,
+    /// Ventanas que se han sacado de debajo de una barra: cuándo empezó y
+    /// cuántas veces. Si una no para de volver, se deja de insistir un rato.
+    rescued: HashMap<isize, (Instant, u32)>,
+    /// Lo mismo, de las veces que se ha vuelto a pedir el sitio de las barras.
+    reclaimed: (Instant, u32),
     /// Se ha pulsado ya: no vuelven a salir hasta señalar otra cosa.
     pressed_app: Option<String>,
     closing: Option<Closing>,
@@ -238,6 +240,7 @@ impl Shell {
             preview: None,
             preview_changed: false,
             rescued: HashMap::new(),
+            reclaimed: (Instant::now(), 0),
             pressed_app: None,
             closing: None,
             held: None,
@@ -2265,6 +2268,7 @@ impl Shell {
     fn update_windows(&mut self) -> Result<bool> {
         self.hide_taskbar();
         let changed = self.state.set_windows(self.tasks.list());
+        self.keep_reserved()?;
         self.rescue_titles();
         if !changed {
             return Ok(false);
@@ -2274,12 +2278,60 @@ impl Shell {
         Ok(true)
     }
 
+    /// Windows olvida a veces el espacio de una barra, por ejemplo al salir de
+    /// un juego: se vuelve a pedir.
+    fn keep_reserved(&mut self) -> Result<()> {
+        const ROUND: Duration = Duration::from_secs(10);
+        const ATTEMPTS: u32 = 5;
+        for index in 0..self.bars.len() {
+            // Bajo un juego no hace falta, y al salir se vuelve a mirar.
+            if self.state.is_covered(self.bars[index].monitor()) || !self.bars[index].is_forgotten()
+            {
+                continue;
+            }
+            let (since, times) = &mut self.reclaimed;
+            if since.elapsed() > ROUND {
+                (*since, *times) = (Instant::now(), 0);
+            }
+            *times += 1;
+            if *times <= ATTEMPTS {
+                log("Windows había olvidado el espacio de una barra");
+                self.bars[index].reclaim(&self.gpu, &self.state)?;
+                self.refit_maximized(self.bars[index].monitor());
+                events::windows_may_have_changed();
+            }
+        }
+        Ok(())
+    }
+
+    /// Devuelve a las ventanas maximizadas el tope de las barras. Windows no
+    /// recoloca las que ya lo estaban.
+    fn refit_maximized(&self, handle: HMONITOR) {
+        let mut monitors = self.monitors.iter();
+        let Some(monitor) = monitors.find(|monitor| monitor.handle == handle) else {
+            return;
+        };
+        let Some(area) = monitors::work_area(handle) else {
+            return;
+        };
+        // Se conserva lo que reserven otras aplicaciones.
+        let free = area.intersection(unbarred_area(&self.bars, monitor));
+        monitors::set_work_area(free);
+        for window in &self.state.windows {
+            if window.monitor == handle
+                && !window.minimized
+                && !window.fullscreen
+                && tasks::is_maximized(window.hwnd)
+            {
+                tasks::refit(window.hwnd, monitor.rect, free);
+            }
+        }
+    }
+
     /// Con el título debajo de la barra no habría por dónde coger la ventana.
     fn rescue_titles(&mut self) {
-        // Mientras se arrastra, manda quien la arrastra.
-        if self.held.is_some() {
-            return;
-        }
+        const ROUND: Duration = Duration::from_secs(3);
+        const ATTEMPTS: u32 = 5;
         for window in &self.state.windows {
             if window.minimized || window.fullscreen || tasks::is_maximized(window.hwnd) {
                 continue;
@@ -2290,10 +2342,24 @@ impl Shell {
             else {
                 continue;
             };
-            let Some(by) = blazon_core::hidden_title(place, free_area(&self.bars, monitor)) else {
+            let Some(by) = blazon_core::hidden_title(place, unbarred_area(&self.bars, monitor))
+            else {
                 continue;
             };
-            if self.rescued.insert(window.hwnd.0 as isize, place) != Some(place) {
+            // Mientras se arrastra, manda quien la arrastra. No se espera a que
+            // Windows diga que la ha soltado: al arrastrar una pestaña, algunos
+            // navegadores cambian de ventana a mitad.
+            if blazon_win::docking::is_button_down() {
+                events::windows_may_have_changed();
+                return;
+            }
+            let key = window.hwnd.0 as isize;
+            let (since, times) = self.rescued.entry(key).or_insert((Instant::now(), 0));
+            if since.elapsed() > ROUND {
+                (*since, *times) = (Instant::now(), 0);
+            }
+            *times += 1;
+            if *times <= ATTEMPTS {
                 tasks::lower(window.hwnd, by);
             }
         }
@@ -2694,11 +2760,20 @@ fn in_background(open: impl FnOnce() + Send + 'static) {
 
 /// Lo que dejan libre las barras pegadas a los bordes de un monitor.
 fn free_area(bars: &[Bar], monitor: &Monitor) -> Rect {
+    without(bars, monitor, Bar::docked_strip)
+}
+
+/// Lo que no tapa ninguna barra, tampoco las separadas del borde.
+fn unbarred_area(bars: &[Bar], monitor: &Monitor) -> Rect {
+    without(bars, monitor, Bar::reserved_strip)
+}
+
+fn without(bars: &[Bar], monitor: &Monitor, strip: impl Fn(&Bar) -> Option<(Edge, Rect)>) -> Rect {
     let mut area = monitor.rect;
     let strips = bars
         .iter()
         .filter(|bar| bar.monitor() == monitor.handle)
-        .filter_map(Bar::docked_strip);
+        .filter_map(strip);
     for (edge, strip) in strips {
         match edge {
             Edge::Left => area.left = area.left.max(strip.right),
