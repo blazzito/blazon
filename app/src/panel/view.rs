@@ -34,6 +34,10 @@ const DAY: i32 = 32;
 const TRAY_CELL: i32 = 44;
 const TRAY_COLUMNS: i32 = 6;
 const TRAY_TIP: i32 = 26;
+/// Lo más que ocupa la vista previa de un escritorio.
+const PREVIEW: (i32, i32) = (396, 150);
+const PREVIEW_LABEL: i32 = 30;
+const PREVIEW_GAP: i32 = 12;
 
 const WHITE: Rgb = Rgb {
     r: 1.0,
@@ -99,6 +103,7 @@ pub const fn width(kind: Kind) -> i32 {
         Kind::Sound | Kind::Connections => 360,
         Kind::Calendar => 312,
         Kind::Tray => TRAY_CELL * TRAY_COLUMNS + (10 + CARD_PADDING) * 2,
+        Kind::Desktops => PREVIEW.0 + (10 + CARD_PADDING) * 2,
         Kind::Widgets => 280,
     }
 }
@@ -222,6 +227,24 @@ impl Layout {
                     });
                 }
             }
+            Row::Space {
+                index, removable, ..
+            } => {
+                // Va primero: está dentro de la otra.
+                if *removable {
+                    self.hits.push(Hit {
+                        area: self.preview_close(area),
+                        action: HitAction::Run(Command::RemoveDesktop(*index)),
+                    });
+                }
+                self.hits.push(Hit {
+                    area: Rect {
+                        bottom: area.bottom - self.px(PREVIEW_GAP),
+                        ..area
+                    },
+                    action: HitAction::Run(Command::Desktop(*index)),
+                });
+            }
             Row::Memo { .. } => self.hits.push(Hit {
                 area,
                 action: HitAction::Write,
@@ -315,6 +338,39 @@ impl Layout {
         Ok(())
     }
 
+    /// Dónde va la vista previa de cada escritorio.
+    pub fn previews(&self) -> impl Iterator<Item = Rect> {
+        self.cards.iter().flat_map(|(card, _, areas)| {
+            let rows = card.rows.iter().zip(areas);
+            rows.filter_map(|(row, area)| match row {
+                Row::Space { screen, .. } => Some(self.preview(*area, *screen)),
+                _ => None,
+            })
+        })
+    }
+
+    fn preview(&self, row: Rect, screen: Rect) -> Rect {
+        let (width, height) = preview_size(screen);
+        let left = row.left + (row.width() - self.px(width)) / 2;
+        Rect {
+            left,
+            top: row.top,
+            right: left + self.px(width),
+            bottom: row.top + self.px(height),
+        }
+    }
+
+    fn preview_close(&self, row: Rect) -> Rect {
+        let side = self.px(PREVIEW_LABEL);
+        let bottom = row.bottom - self.px(PREVIEW_GAP);
+        Rect {
+            left: row.right - side,
+            top: bottom - side,
+            right: row.right,
+            bottom,
+        }
+    }
+
     fn switch(&self, card: Rect) -> Rect {
         let (width, height) = (self.px(SWITCH.0), self.px(SWITCH.1));
         let right = card.right - self.px(CARD_PADDING);
@@ -390,6 +446,17 @@ impl Layout {
     }
 }
 
+/// Con la forma de la pantalla, en píxeles lógicos.
+fn preview_size(screen: Rect) -> (i32, i32) {
+    let (width, height) = (screen.width().max(1), screen.height().max(1));
+    let tall = PREVIEW.0 * height / width;
+    if tall <= PREVIEW.1 {
+        (PREVIEW.0, tall)
+    } else {
+        (PREVIEW.1 * width / height, PREVIEW.1)
+    }
+}
+
 /// Alto lógico de una fila.
 fn height(row: &Row) -> i32 {
     match row {
@@ -401,6 +468,7 @@ fn height(row: &Row) -> i32 {
         Row::Tray(icons) => {
             TRAY_CELL * (icons.len() as i32 + TRAY_COLUMNS - 1).div_euclid(TRAY_COLUMNS) + TRAY_TIP
         }
+        Row::Space { screen, .. } => preview_size(*screen).1 + PREVIEW_LABEL + PREVIEW_GAP,
         Row::Note(_) => 32,
         Row::Clock { .. } => 108,
         Row::Digits { .. } => designs::DIGITS,
@@ -563,6 +631,17 @@ impl Look<'_> {
             } => self.meter(name, detail, *percent, area),
             Row::Month(month) => self.month(month, area),
             Row::Tray(icons) => self.tray(icons, area),
+            Row::Space {
+                name,
+                detail,
+                current,
+                removable,
+                screen,
+                ..
+            } => {
+                let preview = self.layout.preview(area, *screen);
+                self.space(name, detail, *current, *removable, preview, area)
+            }
             Row::Clock { time, date } => {
                 let visible = self.at(area);
                 let middle = visible.top + self.px(76);
@@ -960,6 +1039,57 @@ impl Look<'_> {
             ..visible
         };
         self.painter.label(tip, Font::Hint, line, self.text, 0.75)
+    }
+
+    /// La vista previa la pinta Windows encima: aquí va lo que la rodea.
+    fn space(
+        &self,
+        name: &str,
+        detail: &str,
+        current: bool,
+        removable: bool,
+        preview: Rect,
+        area: Rect,
+    ) -> Result<()> {
+        let inside = self.at(preview);
+        let close = self.layout.preview_close(area);
+        let hover = !self.hovers(close)
+            && self
+                .hover
+                .is_some_and(|hover| hover.contains(preview.left, preview.top));
+        let edge = inside.inset(-self.px(2));
+        let radius = self.px(4) as f32;
+        if current {
+            self.painter.fill(edge, radius, self.tone, 1.0)?;
+        } else {
+            let opacity = if hover { 0.55 } else { 0.18 };
+            self.painter.fill(edge, radius, self.text, opacity)?;
+        }
+        self.painter.fill(inside, 0.0, self.back, 1.0)?;
+
+        let cell = self.at(close);
+        let mut label = Rect {
+            left: area.left,
+            right: area.right,
+            ..cell
+        };
+        if removable {
+            label.right = cell.left - self.px(4);
+            let lit = self.hovers(close);
+            if lit {
+                let round = self.px(6) as f32;
+                let around = cell.inset(self.px(2));
+                self.painter.fill(around, round, self.text, 0.12)?;
+            }
+            self.painter.glyph('\u{E711}', cell, self.text)?;
+        }
+        let left = self.right_label(detail, Font::Hint, label, self.text, 0.65)?;
+        let label = Rect {
+            right: left - self.px(8),
+            ..label
+        };
+        let color = if current { self.tone } else { self.text };
+        self.painter.label(name, Font::Row, label, color, 1.0)
     }
 
     /// Texto pegado a la derecha. Devuelve dónde empieza.

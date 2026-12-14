@@ -100,6 +100,8 @@ pub enum Font {
     Caption,
     /// Opción de los ajustes.
     Choice,
+    /// Nombre bajo un icono del escritorio: en dos líneas, desde arriba.
+    Tile,
 }
 
 /// Una letra cualquiera, para enseñarla.
@@ -132,6 +134,7 @@ impl Font {
             Self::Name => 16.0,
             Self::Caption => 12.0,
             Self::Choice => 13.0,
+            Self::Tile => 12.0,
         }
     }
 
@@ -344,6 +347,10 @@ impl Gpu {
     }
 
     /// Recoge los iconos que han terminado de cargar.
+    pub fn forget_icon(&self, app: &str) {
+        self.icons.forget(app);
+    }
+
     pub fn receive_icons(&self) -> bool {
         self.icons.receive()
     }
@@ -473,7 +480,9 @@ impl Gpu {
                 font.size() * scale,
                 w!(""),
             )?;
-            if font.is_leading() || matches!(font, Font::Name | Font::Caption | Font::Choice) {
+            if font.is_leading()
+                || matches!(font, Font::Name | Font::Caption | Font::Choice | Font::Tile)
+            {
                 // Lo que no cabe acaba en puntos suspensivos.
                 let sign = self.write.CreateEllipsisTrimmingSign(&format)?;
                 let trimming = DWRITE_TRIMMING {
@@ -485,7 +494,7 @@ impl Gpu {
             if !font.is_leading() && font != Font::Note {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
-            if font != Font::Note {
+            if !matches!(font, Font::Note | Font::Tile) {
                 format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             }

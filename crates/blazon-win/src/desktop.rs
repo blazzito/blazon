@@ -99,7 +99,7 @@ fn is_opaque(hwnd: HWND) -> bool {
 }
 
 /// Lo que se ve de la ventana, sin el borde invisible para cambiar su tamaño.
-fn frame(hwnd: HWND) -> Option<Rect> {
+pub(crate) fn frame(hwnd: HWND) -> Option<Rect> {
     let mut rect = RECT::default();
     // SAFETY: `rect` tiene el tamaño declarado.
     unsafe {

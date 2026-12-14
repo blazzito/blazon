@@ -5,30 +5,34 @@ use std::{collections::HashMap, mem::size_of, path::Path};
 use blazon_core::Rect;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
-                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+                MonitorFromWindow,
             },
         },
         Storage::Packaging::Appx::GetApplicationUserModelId,
         System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            QueryFullProcessImageNameW, TerminateProcess,
         },
         UI::{
             Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
             WindowsAndMessaging::{
-                EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
-                GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-                IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE,
-                SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetCursorPos,
+                GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+                IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+                SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE,
+                WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW,
             },
         },
     },
-    core::{BOOL, PWSTR},
+    core::{BOOL, PWSTR, Result, w},
 };
 
 use crate::apps;
@@ -55,16 +59,11 @@ pub struct Tasks {
 impl Tasks {
     /// Ventanas del escritorio virtual actual, de la más reciente a la menos.
     pub fn list(&mut self) -> Vec<Window> {
-        let mut handles: Vec<HWND> = Vec::new();
-        // SAFETY: `handles` vive durante la enumeración, que es síncrona.
-        unsafe {
-            let _ = EnumWindows(Some(collect), LPARAM(&raw mut handles as isize));
-        }
         // SAFETY: Consulta de solo lectura.
         let active = unsafe { GetForegroundWindow() };
-        handles
+        all()
             .into_iter()
-            .filter(|&hwnd| is_task(hwnd))
+            .filter(|&hwnd| !is_cloaked(hwnd))
             .filter_map(|hwnd| self.describe(hwnd, active))
             .collect()
     }
@@ -133,11 +132,131 @@ pub fn minimize(hwnd: HWND) {
     }
 }
 
+/// Una ventana que el usuario tiene cogida, y dónde estaba.
+pub struct Held {
+    pub hwnd: HWND,
+    start: Rect,
+    placement: WINDOWPLACEMENT,
+}
+
+impl Held {
+    pub fn new(hwnd: HWND) -> Option<Self> {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Estructura local con su tamaño.
+        unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+        Some(Self {
+            hwnd,
+            start: bounds(hwnd)?,
+            placement,
+        })
+    }
+
+    /// La está moviendo. Windows avisa igual cuando solo cambia de tamaño.
+    pub fn is_moving(&self) -> bool {
+        bounds(self.hwnd).is_some_and(|now| now != self.start && !now.is_resized_from(self.start))
+    }
+
+    /// La deja entera y centrada en la pantalla donde está el puntero, con el
+    /// tamaño que tenía; si estaba maximizada, como estaba.
+    pub fn settle(&self) {
+        // SAFETY: Estructuras locales. Sin esperar a la otra aplicación, y si
+        // la ventana ya no existe no hacen nada.
+        unsafe {
+            if self.placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                let placement = WINDOWPLACEMENT {
+                    flags: self.placement.flags | WPF_ASYNCWINDOWPLACEMENT,
+                    ..self.placement
+                };
+                let _ = SetWindowPlacement(self.hwnd, &placement);
+                return;
+            }
+            let mut pointer = POINT::default();
+            let _ = GetCursorPos(&mut pointer);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let place = self.start.centered_in(crate::from_win(info.rcWork));
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                place.left,
+                place.top,
+                place.width(),
+                place.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
+
+fn bounds(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: Estructura local.
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(crate::from_win(rect))
+}
+
 /// Pide a la ventana que se cierre; puede preguntar si hay algo sin guardar.
 pub fn close(hwnd: HWND) {
     // SAFETY: Igual que en `activate`.
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Las de todos los escritorios virtuales, de la más reciente a la menos.
+pub(crate) fn all() -> Vec<HWND> {
+    let mut handles: Vec<HWND> = Vec::new();
+    // SAFETY: `handles` vive durante la enumeración, que es síncrona.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&raw mut handles as isize));
+    }
+    handles.retain(|&hwnd| is_task(hwnd));
+    handles
+}
+
+/// De quién son esas ventanas, sin repetir.
+pub fn processes(windows: &[HWND]) -> Vec<u32> {
+    let mut found: Vec<u32> = windows.iter().filter_map(|&hwnd| owner(hwnd)).collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Las de la Tienda están dentro de una ventana de `ApplicationFrameHost`, que
+/// las comparte todas: hay que buscar la suya.
+fn owner(hwnd: HWND) -> Option<u32> {
+    let process = |hwnd| {
+        let mut pid = 0;
+        // SAFETY: Consulta de solo lectura.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (pid != 0).then_some(pid)
+    };
+    let host = process(hwnd)?;
+    let path = Process::open(host).and_then(|process| process.path());
+    let name = path.as_ref().and_then(|path| Path::new(path).file_name());
+    if !name.is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe")) {
+        return Some(host);
+    }
+    // SAFETY: Consulta de solo lectura.
+    let inner = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) };
+    process(inner.ok()?)
+}
+
+/// Lo termina sin avisarle: se pierde lo que no esté guardado.
+pub fn kill(process: u32) -> Result<()> {
+    // SAFETY: El identificador se cierra al soltar `process`.
+    unsafe {
+        let process = Process(OpenProcess(PROCESS_TERMINATE, false, process)?);
+        TerminateProcess(process.0, 1)
     }
 }
 
@@ -161,17 +280,24 @@ fn is_task(hwnd: HWND) -> bool {
         if !forced && (hidden || owned) {
             return false;
         }
-        // Windows "encapota" las ventanas de otros escritorios virtuales y las
-        // de apps suspendidas.
-        let mut cloaked = 0u32;
+        !title(hwnd).is_empty()
+    }
+}
+
+/// Windows "encapota" las ventanas de otros escritorios virtuales y las de
+/// apps suspendidas.
+pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` tiene el tamaño declarado.
+    unsafe {
         let _ = DwmGetWindowAttribute(
             hwnd,
             DWMWA_CLOAKED,
             (&raw mut cloaked).cast(),
             size_of::<u32>() as u32,
         );
-        cloaked == 0 && !title(hwnd).is_empty()
     }
+    cloaked != 0
 }
 
 fn is_fullscreen(hwnd: HWND, monitor: HMONITOR) -> bool {

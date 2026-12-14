@@ -3,6 +3,7 @@
 pub mod calc;
 pub mod calendar;
 pub mod color;
+pub mod groups;
 pub mod input;
 pub mod layout;
 pub mod search;
@@ -28,6 +29,31 @@ impl Rect {
 
     pub const fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    /// Del mismo tamaño y en el centro de `area`, sin salirse de ella.
+    pub fn centered_in(self, area: Self) -> Self {
+        let (width, height) = (
+            self.width().min(area.width()),
+            self.height().min(area.height()),
+        );
+        let left = area.left + (area.width() - width) / 2;
+        let top = area.top + (area.height() - height) / 2;
+        Self {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    /// Si a `old` solo se le ha arrastrado un borde o una esquina: los
+    /// contrarios siguen en su sitio.
+    pub const fn is_resized_from(self, old: Self) -> bool {
+        let across = self.left == old.left || self.right == old.right;
+        let down = self.top == old.top || self.bottom == old.bottom;
+        let same = self.width() == old.width() && self.height() == old.height();
+        across && down && !same
     }
 
     /// Si este rectángulo tapa por completo a `other`.
@@ -173,6 +199,42 @@ mod tests {
         right: 6880,
         bottom: 1440,
     };
+
+    #[test]
+    fn centers_without_leaving_the_area() {
+        let window = Rect {
+            left: -50,
+            top: 900,
+            right: 950,
+            bottom: 1500,
+        };
+        let centered = window.centered_in(SECOND_MONITOR);
+        assert_eq!((centered.left, centered.top), (4660, 420));
+        assert_eq!((centered.width(), centered.height()), (1000, 600));
+        let huge = Rect {
+            right: 9000,
+            bottom: 5000,
+            ..window
+        };
+        assert_eq!(huge.centered_in(SECOND_MONITOR), SECOND_MONITOR);
+    }
+
+    #[test]
+    fn tells_a_resize_from_a_move() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let old = rect(100, 100, 500, 400);
+        assert!(rect(100, 20, 500, 400).is_resized_from(old));
+        assert!(rect(60, 20, 500, 400).is_resized_from(old));
+        // Movida, también si al cogerla recupera otro tamaño.
+        assert!(!rect(100, 20, 500, 320).is_resized_from(old));
+        assert!(!rect(30, 10, 330, 210).is_resized_from(old));
+        assert!(!old.is_resized_from(old));
+    }
 
     #[test]
     fn several_windows_can_cover_together() {

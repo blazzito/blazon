@@ -281,7 +281,7 @@ fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     }
 }
 
-fn link_target(file: &Path) -> Option<String> {
+pub(crate) fn link_target(file: &Path) -> Option<String> {
     // SAFETY: Objetos COM locales y un búfer local.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;

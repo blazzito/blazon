@@ -6,6 +6,7 @@ mod catalog;
 mod clock;
 mod corners;
 mod events;
+mod groups;
 mod guard;
 mod habits;
 mod icons;
@@ -30,11 +31,7 @@ use windows::{
         Foundation::{
             ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
         },
-        System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
-            LibraryLoader::GetModuleHandleW,
-            Threading::CreateMutexW,
-        },
+        System::{LibraryLoader::GetModuleHandleW, Ole::OleInitialize, Threading::CreateMutexW},
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{
@@ -57,6 +54,7 @@ pub const PANEL_CLASS: PCWSTR = w!("BlazonPanel");
 pub const WIDGET_CLASS: PCWSTR = w!("BlazonWidget");
 pub const SETTINGS_CLASS: PCWSTR = w!("BlazonSettings");
 pub const INDICATOR_CLASS: PCWSTR = w!("BlazonIndicator");
+pub const GROUP_CLASS: PCWSTR = w!("BlazonGroup");
 pub const CONTROLLER_CLASS: PCWSTR = w!("BlazonShell");
 
 fn main() {
@@ -108,13 +106,15 @@ fn run_shell() -> Result<()> {
             return Ok(());
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Inicia COM y, además, el arrastre de archivos.
+        OleInitialize(None)?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         register(instance, BAR_CLASS, events::bar_proc)?;
         register(instance, CORNER_CLASS, events::corner_proc)?;
         register(instance, LAUNCHER_CLASS, events::popup_proc)?;
         register(instance, PANEL_CLASS, events::popup_proc)?;
         register(instance, WIDGET_CLASS, events::widget_proc)?;
+        register(instance, GROUP_CLASS, events::widget_proc)?;
         register(instance, SETTINGS_CLASS, events::settings_proc)?;
         register(instance, INDICATOR_CLASS, events::popup_proc)?;
         register(instance, CONTROLLER_CLASS, events::controller_proc)?;

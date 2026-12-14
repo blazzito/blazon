@@ -2,6 +2,7 @@
 //! `widgets.toml`, que escribe Blazon.
 
 mod edit;
+mod groups;
 mod shortcut;
 mod widgets;
 
@@ -19,6 +20,7 @@ pub use edit::{
     Change, ImportError, NameError, Origin, Scope, change, export_theme, import_theme,
     remove_theme, rounded, save_theme_as, theme_origin,
 };
+pub use groups::{Group, Groups, load_groups, save_groups};
 pub use shortcut::Shortcut;
 pub use widgets::{
     ClockDesign, Design, MediaDesign, SystemDesign, Widget, WidgetKind, clamp_zoom, load_widgets,

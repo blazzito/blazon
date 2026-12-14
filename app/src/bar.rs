@@ -32,6 +32,8 @@ const GAP: i32 = 2;
 const DOT: i32 = 18;
 const DOT_ACTIVE: i32 = 32;
 const DOT_THICKNESS: i32 = 8;
+/// Mientras se arrastra algo, para acertar con facilidad.
+const DOT_TARGET: i32 = 44;
 /// Con menos opacidad que esta, el tema no quiere fondo.
 const CLEAR: f32 = 0.15;
 /// Lo que queda a la vista de una barra oculta, para poder llamarla.
@@ -263,6 +265,12 @@ impl Bar {
         })
     }
 
+    /// Ese punto de la pantalla, si está en la barra, en sus coordenadas.
+    pub fn local(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        let inside = self.rect.contains(x, y) && !self.covered;
+        inside.then(|| (x - self.rect.left, y - self.rect.top))
+    }
+
     /// Junto al puntero, para lo que no abre un elemento.
     pub fn anchor_at_pointer(&self) -> Anchor {
         let (x, y) = window::cursor();
@@ -346,6 +354,7 @@ impl Bar {
         match &item.content {
             Content::Glyph(_) | Content::Warning => self.px((self.config.size * 5 / 6).max(30)),
             Content::App { .. } => self.px(self.config.size - 2),
+            Content::Dot if state.carrying => self.px(DOT_TARGET),
             Content::Dot if item.active => self.px(DOT_ACTIVE),
             Content::Dot => self.px(DOT),
             Content::Clock => {
@@ -456,6 +465,22 @@ impl Bar {
             Content::Clock => {
                 let lines = self.clock(state);
                 painter.lines(&lines, area, palette.text)
+            }
+            Content::Dot if state.carrying => {
+                let place = area.inset(self.px(3));
+                let radius = self.px(6) as f32;
+                let (color, opacity, text) = if hover && !item.active {
+                    (palette.accent, 1.0, palette.background)
+                } else {
+                    (palette.text, 0.16, palette.text)
+                };
+                painter.fill(place, radius, color, opacity)?;
+                let Action::Desktop(index) = item.action else {
+                    return Ok(());
+                };
+                let number = (index + 1).to_string();
+                let opacity = if item.active { 0.45 } else { 1.0 };
+                painter.label(&number, Font::Small, place, text, opacity)
             }
             Content::Dot => {
                 let mark = centered(

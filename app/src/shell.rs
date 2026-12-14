@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -17,7 +18,9 @@ use blazon_core::{Edge, Rect, until_next_minute};
 use blazon_win::{
     appearance, apps,
     badges::Badges,
-    clipboard, desktops, dialogs,
+    clipboard, desktop_icons, desktop_moves,
+    desktops::{self, Desktops},
+    dialogs,
     frames::{Frames, Look},
     hotkey::{Hotkey, Modifiers, WindowsKey},
     keys,
@@ -25,7 +28,7 @@ use blazon_win::{
     network,
     session::SessionAction,
     signal, startup, taskbar,
-    tasks::{self, Tasks},
+    tasks::{self, Held, Tasks},
     tray::{Press, Tray, TrayIcon},
     volume::Volume,
 };
@@ -46,6 +49,7 @@ use crate::{
         self, Button, Event, HOTKEY_LAUNCHER, HOTKEY_VOLUME_DOWN, HOTKEY_VOLUME_MUTE,
         HOTKEY_VOLUME_UP, HOTKEY_WINDOWS_KEY, Source, VolumeKey,
     },
+    groups::{self, Ground, Groups},
     indicator::Indicator,
     launcher::{Launcher, Outcome},
     log,
@@ -102,6 +106,18 @@ enum Picked {
     Export(String, PathBuf),
 }
 
+/// Un escritorio virtual que se está quitando.
+struct Closing {
+    index: usize,
+    /// Dónde estaba el usuario.
+    back: usize,
+    /// Cuántos había.
+    count: usize,
+    asked: Instant,
+    /// Ya se le ha pedido a Windows: otra vez quitaría uno de más.
+    sent: bool,
+}
+
 pub struct Shell {
     settings: Option<Settings>,
     /// Falta dibujar lo último que ha pasado en los ajustes.
@@ -109,6 +125,11 @@ pub struct Shell {
     picked: (Sender<Picked>, Receiver<Picked>),
     launcher: Option<Launcher>,
     panel: Option<Panel>,
+    closing: Option<Closing>,
+    /// Ventana que mueve el usuario, por si la suelta en un escritorio.
+    held: Option<Held>,
+    /// Aplicación pulsada en una barra y dónde: se arrastra si se mueve.
+    lifted: Option<(String, i32, i32)>,
     indicator: Option<Indicator>,
     tray: Option<Tray>,
     badges: Badges,
@@ -119,10 +140,12 @@ pub struct Shell {
     bars: Vec<Bar>,
     corners: Vec<Corners>,
     widgets: Widgets,
+    groups: Groups,
     /// Las ventanas de los demás programas.
     frames: Frames,
     /// Falta comprobar si hay que dibujar algún widget.
     widgets_changed: bool,
+    groups_changed: bool,
     gpu: Gpu,
     /// Solo si Windows tiene activadas las transparencias.
     blur: Option<Blur>,
@@ -168,6 +191,7 @@ impl Shell {
             time: String::new(),
             date: String::new(),
             desktops: desktops::read(),
+            carrying: false,
             network: network::read(),
             volume: volume.as_ref().and_then(Volume::level),
             windows: Vec::new(),
@@ -188,6 +212,9 @@ impl Shell {
             picked: channel(),
             launcher: None,
             panel: None,
+            closing: None,
+            held: None,
+            lifted: None,
             indicator: None,
             tray: None,
             badges: Badges::watch(events::signal(Source::Badges)),
@@ -196,8 +223,10 @@ impl Shell {
             bars: Vec::new(),
             corners: Vec::new(),
             widgets: Widgets::new(&folder),
+            groups: Groups::new(&folder),
             frames: Frames::default(),
             widgets_changed: true,
+            groups_changed: true,
             gpu: Gpu::new(&config.style)?,
             blur: None,
             theme,
@@ -261,6 +290,10 @@ impl Shell {
             self.widgets.refresh(&self.gpu, &self.state)?;
         }
         self.widgets_changed = false;
+        if self.groups_changed {
+            self.groups.refresh(&self.gpu, &self.state)?;
+        }
+        self.groups_changed = false;
         self.place_corners()?;
         self.gpu.present()
     }
@@ -286,11 +319,14 @@ impl Shell {
             Event::ExplorerRestarted => {
                 self.apply_config()?;
                 self.take_tray();
+                self.groups.explorer_restarted();
                 false
             }
             Event::Windows => {
                 self.widgets.windows_changed();
                 self.widgets_changed = true;
+                self.groups.windows_changed();
+                self.groups_changed = true;
                 self.update_windows()?
             }
             Event::Flash(hwnd) => {
@@ -305,7 +341,11 @@ impl Shell {
                 }
                 new
             }
-            Event::Desktops => replace(&mut self.state.desktops, desktops::read()),
+            Event::Desktops => {
+                let changed = replace(&mut self.state.desktops, desktops::read());
+                self.close_desktop();
+                changed
+            }
             Event::Level => self.update_volume(),
             Event::AudioDevice => {
                 if let Some(volume) = &mut self.volume {
@@ -315,7 +355,30 @@ impl Shell {
             }
             Event::Network => replace(&mut self.state.network, network::read()),
             Event::Config => self.reload()?,
-            Event::Icons => self.gpu.receive_icons(),
+            Event::Icons => {
+                let new = self.gpu.receive_icons();
+                if new {
+                    self.groups.touch();
+                    self.groups_changed = true;
+                }
+                new
+            }
+            Event::Dropped => {
+                if self.groups.dropped() {
+                    self.build_groups()?;
+                }
+                self.groups_changed = true;
+                false
+            }
+            Event::Desktop => {
+                if self.groups.receive(&self.gpu) {
+                    self.build_groups()?;
+                }
+                self.groups.refresh(&self.gpu, &self.state)?;
+                self.gpu.present()?;
+                self.groups.hide_windows_icons();
+                false
+            }
             Event::Apps => {
                 if self.catalog.receive()
                     && let Some(launcher) = &mut self.launcher
@@ -390,6 +453,15 @@ impl Shell {
                 } else if let Some(settings) = self.settings_at(hwnd) {
                     let outcome = settings.press(x, y);
                     self.finish_settings(outcome)?;
+                } else if self.groups.has(hwnd) {
+                    self.groups.press(hwnd, x, y);
+                } else if let Some(bar) = find(&mut self.bars, hwnd) {
+                    self.lifted = match bar.action_at(x, y) {
+                        Some(Action::App(app)) if self.state.desktops.count > 1 => {
+                            Some((app.clone(), x, y))
+                        }
+                        _ => None,
+                    };
                 } else {
                     self.widgets.press(hwnd, x, y);
                 }
@@ -402,6 +474,9 @@ impl Shell {
                 } else if let Some(settings) = self.focused_settings() {
                     settings.text(letter);
                     self.settings_changed = true;
+                } else if self.groups.is_writing() {
+                    self.groups.text(letter);
+                    self.groups_changed = true;
                 } else {
                     self.widgets.text(letter);
                     self.widgets_changed = true;
@@ -418,6 +493,9 @@ impl Shell {
                 } else if let Some(settings) = self.focused_settings() {
                     let outcome = settings.key(key);
                     self.finish_settings(outcome)?;
+                } else if self.groups.is_writing() {
+                    self.groups.key(key);
+                    self.groups_changed = true;
                 } else {
                     self.widgets.key(&self.gpu, key);
                     self.widgets_changed = true;
@@ -431,6 +509,9 @@ impl Shell {
                     self.close_panel()?;
                 } else if self.settings_at(hwnd).is_some() {
                     self.close_settings();
+                } else if self.groups.has(hwnd) {
+                    self.groups.dismiss(hwnd);
+                    self.groups_changed = true;
                 } else if self.widgets.has(hwnd) {
                     self.widgets.dismiss(hwnd);
                     self.widgets_changed = true;
@@ -447,7 +528,44 @@ impl Shell {
                 }
                 changed
             }
+            Event::Grabbed(hwnd) => {
+                let windows = &self.state.windows;
+                let known = windows.iter().any(|window| window.hwnd == hwnd);
+                let useful = known && self.state.desktops.count > 1;
+                self.held = useful.then(|| Held::new(hwnd)).flatten();
+                false
+            }
+            Event::Carried(hwnd) => {
+                let held = self.held.as_ref().filter(|held| held.hwnd == hwnd);
+                if !held.is_some_and(Held::is_moving) {
+                    return Ok(false);
+                }
+                let (x, y) = window::cursor();
+                let over = self.bars.iter().any(|bar| bar.local(x, y).is_some());
+                if !over && !self.state.carrying {
+                    return Ok(false);
+                }
+                self.carry(over)?;
+                false
+            }
+            Event::Released(hwnd) => {
+                let held = self.held.take().filter(|held| held.hwnd == hwnd);
+                let target = self.desktop_under_pointer();
+                if let (Some(held), Some(target)) = (held, target)
+                    && held.is_moving()
+                {
+                    // Ha quedado debajo de la barra, medio fuera de la pantalla.
+                    held.settle();
+                    send_to_desktop(&[hwnd], target);
+                }
+                self.carry(false)?;
+                false
+            }
             Event::Unheld(hwnd) => {
+                // Otra ventana ha tomado el ratón antes de soltarlo.
+                if self.lifted.take().is_some() {
+                    self.carry(false)?;
+                }
                 if self.settings_at(hwnd).is_some_and(Settings::cancel_drag) {
                     self.gpu.set_fonts(&self.config.style);
                     self.update_settings();
@@ -474,9 +592,15 @@ impl Shell {
                     if let Some(outcome) = settings.pointer(Some((x, y))) {
                         self.finish_settings(outcome)?;
                     }
+                } else if self.groups.has(hwnd) {
+                    let at = Some((x, y));
+                    self.groups.pointer(&self.gpu, hwnd, at, &self.monitors)?;
+                    self.groups_changed = true;
                 } else if self.widgets.has(hwnd) {
                     self.widgets.pointer(hwnd, Some((x, y)), &self.monitors)?;
                     self.widgets_changed = true;
+                } else if self.lifts(x, y) {
+                    self.carry(true)?;
                 } else if let Some(bar) = find(&mut self.bars, hwnd) {
                     bar.pointer(&self.gpu, &self.state, Some((x, y)))?;
                 }
@@ -487,6 +611,9 @@ impl Shell {
                     self.panel_changed |= panel.pointer(None).is_some();
                 } else if let Some(settings) = self.settings_at(hwnd) {
                     self.settings_changed |= settings.pointer(None).is_some();
+                } else if self.groups.has(hwnd) {
+                    self.groups.pointer(&self.gpu, hwnd, None, &self.monitors)?;
+                    self.groups_changed = true;
                 } else if self.widgets.has(hwnd) {
                     self.widgets.pointer(hwnd, None, &self.monitors)?;
                     self.widgets_changed = true;
@@ -526,11 +653,33 @@ impl Shell {
                 }
                 false
             }
+            Event::Click(hwnd, button, x, y) if self.groups.has(hwnd) => {
+                self.groups_changed = true;
+                let outcome = self.groups.click(&self.gpu, hwnd, button, (x, y))?;
+                if matches!(outcome, groups::Outcome::Menu) {
+                    self.group_menu(hwnd)?;
+                }
+                false
+            }
             Event::Click(hwnd, button, x, y) if self.widgets.has(hwnd) => {
                 self.click_widget(hwnd, button, x, y)?;
                 false
             }
+            Event::Click(hwnd, Button::Left, ..)
+                if self.lifted.is_some() && self.state.carrying =>
+            {
+                if let (Some((app, ..)), Some(target)) =
+                    (self.lifted.take(), self.desktop_under_pointer())
+                {
+                    let windows = self.state.windows_of(&app, self.tasks_monitor(hwnd));
+                    let handles: Vec<HWND> = windows.iter().map(|window| window.hwnd).collect();
+                    send_to_desktop(&handles, target);
+                }
+                self.carry(false)?;
+                false
+            }
             Event::Click(hwnd, button, x, y) => {
+                self.lifted = None;
                 let bar = find(&mut self.bars, hwnd);
                 let action = bar.and_then(|bar| bar.action_at(x, y)).cloned();
                 if (button, &action) != (Button::Left, &Some(Action::Launcher)) {
@@ -552,6 +701,47 @@ impl Shell {
         })
     }
 
+    /// Si el icono pulsado ya se está arrastrando.
+    fn lifts(&self, x: i32, y: i32) -> bool {
+        const SLACK: i32 = 8;
+        self.lifted.as_ref().is_some_and(|&(_, from_x, from_y)| {
+            self.state.carrying || (x - from_x).abs().max((y - from_y).abs()) > SLACK
+        })
+    }
+
+    /// Enseña dónde soltar lo que se arrastra, o deja las barras como estaban.
+    fn carry(&mut self, carrying: bool) -> Result<()> {
+        if self.state.carrying != carrying {
+            self.state.carrying = carrying;
+            for bar in &mut self.bars {
+                bar.refresh(&self.gpu, &self.state)?;
+            }
+            if !carrying {
+                self.hide_bars();
+            }
+        }
+        let (x, y) = window::cursor();
+        for bar in &mut self.bars {
+            let at = bar.local(x, y);
+            bar.pointer(&self.gpu, &self.state, at)?;
+        }
+        Ok(())
+    }
+
+    /// El que se señala, si no es el actual.
+    fn desktop_under_pointer(&self) -> Option<usize> {
+        let (x, y) = window::cursor();
+        self.bars.iter().find_map(|bar| {
+            let (x, y) = bar.local(x, y)?;
+            match bar.action_at(x, y) {
+                Some(&Action::Desktop(index)) if index != self.state.desktops.current => {
+                    Some(index)
+                }
+                _ => None,
+            }
+        })
+    }
+
     fn click(&mut self, hwnd: HWND, button: Button, action: Option<Action>) -> Result<bool> {
         match (button, action) {
             (Button::Left, Some(action)) => match action {
@@ -561,6 +751,7 @@ impl Shell {
                     self.toggle_launcher(|monitor| Some(monitor.handle) == handle)?;
                 }
                 Action::Desktop(index) => desktops::switch_to(index),
+                Action::Desktops => self.open_panel(hwnd, &action)?,
                 Action::App(app) => self.use_app(hwnd, &app),
                 // Con la barra de Windows a la vista, la bandeja es la suya.
                 Action::Tray if self.tray.is_none() => keys::hidden_icons(),
@@ -998,6 +1189,27 @@ impl Shell {
                 keys::notifications();
             }
             panel::Command::Done => self.close_panel()?,
+            panel::Command::Desktop(index) => {
+                self.leave_desktop()?;
+                desktops::switch_to(index);
+            }
+            panel::Command::NewDesktop => {
+                self.leave_desktop()?;
+                desktops::create();
+            }
+            panel::Command::RemoveDesktop(index) => {
+                self.leave_desktop()?;
+                let Desktops { count, current } = desktops::read();
+                self.closing = Some(Closing {
+                    index,
+                    back: current,
+                    count,
+                    asked: Instant::now(),
+                    sent: false,
+                });
+                desktops::switch_to(index);
+                self.close_desktop();
+            }
             panel::Command::AddWidget(kind) => self.add_widget(kind)?,
             other => {
                 if let Some(panel) = &mut self.panel {
@@ -1006,6 +1218,35 @@ impl Shell {
             }
         }
         Ok(())
+    }
+
+    /// Cierra el panel antes de pasar a otro escritorio.
+    fn leave_desktop(&mut self) -> Result<()> {
+        if let Some(panel) = &mut self.panel {
+            panel.forget_previous();
+        }
+        self.close_panel()
+    }
+
+    /// Windows solo cierra el escritorio actual: hay que ir a él y volver.
+    fn close_desktop(&mut self) {
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let Some(closing) = &mut self.closing else {
+            return;
+        };
+        let Desktops { count, current } = self.state.desktops;
+        if closing.asked.elapsed() > PATIENCE {
+            self.closing = None;
+        } else if !closing.sent && count == closing.count && current == closing.index {
+            closing.sent = true;
+            desktops::close_current();
+        } else if closing.sent && count < closing.count && desktops::is_settled() {
+            let Closing { index, back, .. } = *closing;
+            self.closing = None;
+            if back != index {
+                desktops::switch_to(back - usize::from(back > index));
+            }
+        }
     }
 
     fn edit_widgets(&mut self, anchor: Anchor) -> Result<()> {
@@ -1038,6 +1279,80 @@ impl Shell {
         )?;
         self.widgets.windows_changed();
         self.widgets.refresh(&self.gpu, &self.state)
+    }
+
+    fn build_groups(&mut self) -> Result<()> {
+        self.groups_changed = true;
+        let taken = self.widgets.rects();
+        let first = self.monitors.first();
+        self.groups.build(&Ground {
+            gpu: &self.gpu,
+            blur: self.blur.as_ref(),
+            instance: self.instance,
+            style: &self.config.widgets,
+            monitors: &self.monitors,
+            free: first.map_or_else(Rect::default, |monitor| free_area(&self.bars, monitor)),
+            taken: &taken,
+        })
+    }
+
+    /// Sustituye los iconos de Windows por los grupos, o al revés.
+    fn toggle_groups(&mut self) -> Result<()> {
+        self.groups.enable(!self.groups.is_enabled());
+        self.build_groups()
+    }
+
+    fn group_menu(&mut self, hwnd: HWND) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Choice {
+            Fold,
+            New,
+            Rename,
+            Remove,
+            Reset,
+            Off,
+        }
+        let fold = if self.groups.is_folded(hwnd) {
+            "Desplegar"
+        } else {
+            "Plegar"
+        };
+        let mut entries = vec![
+            Entry::Command("Nuevo grupo".into(), Choice::New),
+            Entry::Command("Cambiar el nombre".into(), Choice::Rename),
+            Entry::Command(fold.into(), Choice::Fold),
+            Entry::Separator,
+            Entry::Command("Ordenar todo por categorías".into(), Choice::Reset),
+            Entry::Command("Volver a los iconos de Windows".into(), Choice::Off),
+        ];
+        if self.groups.can_remove(hwnd) {
+            // Los archivos se quedan: pasan a otro grupo.
+            let label = "Quitar el grupo, sin borrar lo que tiene";
+            entries.insert(3, Entry::Command(label.into(), Choice::Remove));
+        }
+        match menu::show(hwnd, entries) {
+            Some(Choice::New) => {
+                self.groups.add(hwnd);
+                self.build_groups()?;
+                self.groups.name_last();
+                Ok(())
+            }
+            Some(Choice::Rename) => {
+                self.groups.rename(hwnd);
+                Ok(())
+            }
+            Some(Choice::Remove) => {
+                self.groups.remove(hwnd);
+                self.build_groups()
+            }
+            Some(Choice::Reset) if confirms_reset(hwnd) => {
+                self.groups.reset();
+                self.build_groups()
+            }
+            Some(Choice::Fold) => self.groups.fold(&self.gpu, hwnd),
+            Some(Choice::Off) => self.toggle_groups(),
+            Some(Choice::Reset) | None => Ok(()),
+        }
     }
 
     fn click_widget(&mut self, hwnd: HWND, button: Button, x: i32, y: i32) -> Result<()> {
@@ -1284,6 +1599,11 @@ impl Shell {
             let outcome = panel.wheel(notches, step);
             return self.finish_panel(outcome);
         }
+        if self.groups.has(hwnd) {
+            self.groups.wheel(hwnd, notches);
+            self.groups_changed = true;
+            return Ok(());
+        }
         if self.widgets.has(hwnd) {
             self.widgets.wheel(hwnd, notches);
             self.widgets_changed = true;
@@ -1297,7 +1617,7 @@ impl Shell {
                 }
                 self.show_indicator()?;
             }
-            Some(Action::Desktop(_)) => {
+            Some(Action::Desktop(_) | Action::Desktops) => {
                 let current = self.state.desktops.current as i32;
                 desktops::switch_to((current - notches).max(0) as usize);
             }
@@ -1313,7 +1633,9 @@ impl Shell {
             Window(HWND),
             Open,
             Pin,
+            Send(usize),
             Close,
+            Kill,
         }
         let windows = self.state.windows_of(app, self.tasks_monitor(bar));
         let handles: Vec<HWND> = windows.iter().map(|window| window.hwnd).collect();
@@ -1349,12 +1671,29 @@ impl Shell {
                 "Cerrar todas las ventanas"
             };
             entries.push(Entry::Separator);
+            let Desktops { count, current } = self.state.desktops;
+            entries.extend((0..count).filter(|&index| index != current).map(|index| {
+                let label = format!("Mover al escritorio {}", index + 1);
+                Entry::Command(label, Choice::Send(index))
+            }));
             entries.push(Entry::Command(close.into(), Choice::Close));
+            // Sin Explorer no habría escritorio.
+            if app != apps::EXPLORER {
+                entries.push(Entry::Command("Finalizar tarea".into(), Choice::Kill));
+            }
         }
         match menu::show(bar, entries) {
             Some(Choice::Window(hwnd)) => tasks::activate(hwnd),
             Some(Choice::Open) => launch(app.to_owned()),
             Some(Choice::Close) => handles.into_iter().for_each(tasks::close),
+            Some(Choice::Kill) => {
+                for process in tasks::processes(&handles) {
+                    if let Err(error) = tasks::kill(process) {
+                        log(&format!("no se pudo finalizar {app}: {error}"));
+                    }
+                }
+            }
+            Some(Choice::Send(index)) => send_to_desktop(&handles, index),
             Some(Choice::Pin) => {
                 self.state.toggle_pin(app);
                 if let Err(error) = save_pins(&self.folder, &self.state.pins) {
@@ -1368,9 +1707,11 @@ impl Shell {
     }
 
     fn bar_menu(&mut self, bar: HWND) -> Result<()> {
+        const GROUPS: &str = "Agrupar los iconos del escritorio";
         enum Choice {
             Settings,
             Widgets,
+            Groups,
             Edit,
             TaskManager,
             Quit,
@@ -1378,6 +1719,11 @@ impl Shell {
         let mut entries = vec![
             Entry::Command("Ajustes".into(), Choice::Settings),
             Entry::Command("Widgets del escritorio".into(), Choice::Widgets),
+            if self.groups.is_enabled() {
+                Entry::Checked(GROUPS.into(), Choice::Groups)
+            } else {
+                Entry::Command(GROUPS.into(), Choice::Groups)
+            },
             Entry::Command("Administrador de tareas".into(), Choice::TaskManager),
             Entry::Separator,
             Entry::Command("Salir de Blazon".into(), Choice::Quit),
@@ -1394,6 +1740,7 @@ impl Shell {
                     self.edit_widgets(anchor)?;
                 }
             }
+            Some(Choice::Groups) => self.toggle_groups()?,
             Some(Choice::Edit) => self.edit_config(),
             Some(Choice::TaskManager) => launch("taskmgr.exe".into()),
             // SAFETY: Termina el bucle de este hilo.
@@ -1441,6 +1788,8 @@ impl Shell {
         let palette = self.theme.palette(&self.config.colors);
         let changed = replace(&mut self.state.palette, palette);
         if changed {
+            self.groups.touch();
+            self.groups_changed = true;
             self.dress();
             for corners in &self.corners {
                 corners.draw(&self.gpu, &self.state)?;
@@ -1490,6 +1839,9 @@ impl Shell {
         // Lo que escribe Blazon ya lo tiene; esto es para cambios a mano.
         if self.widgets.reload() {
             self.build_widgets()?;
+        }
+        if self.groups.reload() {
+            self.build_groups()?;
         }
         match Config::load(&self.folder) {
             Ok(config) => {
@@ -1552,6 +1904,8 @@ impl Shell {
             self.corners.clear();
             self.create_corners()?;
             self.widgets.restyle(&self.config.widgets);
+            self.groups.restyle(&self.config.widgets);
+            self.groups_changed = true;
         }
         if self.tray.is_some() != self.replaces_taskbar() {
             self.take_tray();
@@ -1594,6 +1948,7 @@ impl Shell {
         self.close_panel()?;
         self.indicator = None;
         self.widgets.clear();
+        self.groups.clear();
         self.bars.clear();
         self.corners.clear();
         if !appearance::has_transparency() {
@@ -1637,6 +1992,8 @@ impl Shell {
         }
         self.create_corners()?;
         self.build_widgets()?;
+        self.build_groups()?;
+        self.groups.refresh(&self.gpu, &self.state)?;
         self.gpu.present()
     }
 
@@ -1688,6 +2045,7 @@ impl Shell {
         self.panel = None;
         self.indicator = None;
         self.widgets.clear();
+        self.groups.clear();
         self.bars.clear();
         self.corners.clear();
         self.gpu = Gpu::new(&self.config.style)?;
@@ -1703,11 +2061,24 @@ impl Drop for Shell {
         self.indicator = None;
         // Guarda la nota que se estuviera escribiendo.
         self.widgets.clear();
+        self.groups.clear();
+        desktop_icons::restore();
         // Primero se libera el espacio y luego vuelve la barra de Windows.
         self.bars.clear();
         self.tray = None;
         self.frames = Frames::default();
         taskbar::restore();
+    }
+}
+
+fn send_to_desktop(windows: &[HWND], index: usize) {
+    for &hwnd in windows {
+        if let Err(error) = desktop_moves::move_window(hwnd, index) {
+            log(&format!(
+                "no se pudo mover al escritorio {}: {error}",
+                index + 1
+            ));
+        }
     }
 }
 
@@ -1717,6 +2088,7 @@ const fn panel_of(action: &Action) -> Option<Kind> {
         Action::Network => Some(Kind::Connections),
         Action::Clock => Some(Kind::Calendar),
         Action::Tray => Some(Kind::Tray),
+        Action::Desktops => Some(Kind::Desktops),
         _ => None,
     }
 }
@@ -1763,6 +2135,15 @@ const fn beside(monitor: Monitor, rect: Rect) -> Anchor {
         item: rect,
         monitor,
     }
+}
+
+/// Se pierden los grupos propios y lo que se haya movido a mano.
+fn confirms_reset(hwnd: HWND) -> bool {
+    let entries = vec![
+        Entry::Command("Perder mis grupos y ordenar de nuevo".into(), true),
+        Entry::Command("Cancelar".into(), false),
+    ];
+    menu::show(hwnd, entries) == Some(true)
 }
 
 fn confirms_removal(widget: HWND) -> bool {

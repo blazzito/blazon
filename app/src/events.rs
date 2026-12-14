@@ -11,7 +11,7 @@ use blazon_win::{signal::Signal, tray::OWN_BROADCAST};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
-        Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Controls::WM_MOUSELEAVE,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
@@ -20,16 +20,17 @@ use windows::Win32::{
         },
         Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED},
         WindowsAndMessaging::{
-            DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-            EndMenu, GetWindowRect, HTCAPTION, HTCLIENT, KillTimer, MA_NOACTIVATE, PostMessageW,
-            PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SWP_NOACTIVATE,
-            SWP_NOZORDER, SetTimer, SetWindowPos, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
-            WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-            WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-            WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-            WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
+            DefWindowProcW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+            EndMenu, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HTCLIENT, KillTimer,
+            MA_NOACTIVATE, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
+            RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
+            WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION,
+            WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMECHANGE, WM_TIMER,
         },
     },
 };
@@ -99,6 +100,10 @@ pub enum Event {
     Panel,
     /// Lo mismo, para los widgets.
     WidgetData,
+    /// Ha llegado lo que hay en el escritorio.
+    Desktop,
+    /// Se ha soltado algo arrastrado en un grupo.
+    Dropped,
     /// Se ha elegido un archivo, o se ha cancelado.
     Files,
     /// Toca refrescar o cerrar una ventana.
@@ -107,13 +112,19 @@ pub enum Event {
     Press(HWND, i32, i32),
     /// Una ventana ha perdido el foco, o se le pide que se cierre.
     Dismiss(HWND),
+    /// El usuario ha cogido la ventana de otro programa.
+    Grabbed(HWND),
+    /// La mueve.
+    Carried(HWND),
+    /// La suelta.
+    Released(HWND),
     /// Ha cambiado algo del aspecto de Windows, como el fondo o el acento.
     Appearance,
     /// Explorer ha movido el espacio reservado de una barra.
     Place(HWND),
     Pointer(HWND, i32, i32),
     PointerLeft(HWND),
-    /// El puntero se mueve por los ajustes sin el botón pulsado.
+    /// El puntero se mueve sin el botón pulsado.
     Unheld(HWND),
     HideDue(HWND),
     Click(HWND, Button, i32, i32),
@@ -160,12 +171,15 @@ pub enum Source {
     Panel,
     Widgets,
     Files,
+    Desktop,
 }
 
 thread_local! {
     static QUEUE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     /// Primera mitad de un carácter que ocupa dos mensajes, como un emoji.
     static SURROGATE: Cell<u16> = const { Cell::new(0) };
+    /// Aviso de cada movimiento de la ventana que arrastra el usuario.
+    static FOLLOWING: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static CONTROLLER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static MESSAGES: Cell<Registered> = const { Cell::new(Registered { explorer: 0, shell: 0 }) };
 }
@@ -190,7 +204,7 @@ pub fn listen(controller: HWND) {
         let _ = RegisterShellHookWindow(controller);
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
@@ -246,6 +260,11 @@ fn set_timer(hwnd: HWND, id: usize, milliseconds: u32) {
     unsafe { SetTimer(Some(hwnd), id, milliseconds, None) };
 }
 
+/// Para lo que suelta Windows fuera de un procedimiento de ventana.
+pub fn dropped() {
+    push(Event::Dropped);
+}
+
 fn push(event: Event) -> LRESULT {
     QUEUE.with_borrow_mut(|queue| {
         // De la posición del puntero solo interesa la última.
@@ -277,16 +296,69 @@ fn push(event: Event) -> LRESULT {
 
 unsafe extern "system" fn window_changed(
     _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
+    event: u32,
+    hwnd: HWND,
     object: i32,
     _: i32,
     _: u32,
     _: u32,
 ) {
     // Cero es la ventana misma, no una parte de ella.
-    if object == 0 {
-        windows_may_have_changed();
+    if object != 0 {
+        return;
+    }
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART => {
+            follow(Some(hwnd));
+            push(Event::Grabbed(hwnd));
+            return;
+        }
+        EVENT_SYSTEM_MOVESIZEEND => {
+            follow(None);
+            push(Event::Released(hwnd));
+        }
+        _ => {}
+    }
+    windows_may_have_changed();
+}
+
+/// Sigue a la ventana que el usuario mueve, y solo mientras la mueve.
+fn follow(hwnd: Option<HWND>) {
+    let hook = hwnd.map(|hwnd| {
+        let mut process = 0;
+        // SAFETY: `window_moved` no tiene estado, y se quita al soltarla.
+        unsafe {
+            let thread = GetWindowThreadProcessId(hwnd, Some(&mut process));
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(window_moved),
+                process,
+                thread,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        }
+    });
+    if let Some(old) = FOLLOWING.replace(hook) {
+        // SAFETY: Lo puso este hilo.
+        unsafe {
+            let _ = UnhookWinEvent(old);
+        }
+    }
+}
+
+unsafe extern "system" fn window_moved(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if object == 0 && !hwnd.is_invalid() {
+        push(Event::Carried(hwnd));
     }
 }
 
@@ -346,6 +418,7 @@ pub unsafe extern "system" fn controller_proc(
             code if code == Source::Widgets as usize => push(Event::WidgetData),
             code if code == Source::Apps as usize => push(Event::Apps),
             code if code == Source::Files as usize => push(Event::Files),
+            code if code == Source::Desktop as usize => push(Event::Desktop),
             code if code == Source::Seed as usize => push(Event::Appearance),
             code if code == Source::Wallpaper as usize => {
                 set_timer(hwnd, TIMER_APPEARANCE, APPEARANCE_SETTLE_MS);
@@ -411,10 +484,29 @@ pub unsafe extern "system" fn bar_proc(
     if let Some(result) = menu::message(message, lparam) {
         return result;
     }
+    match message {
+        WM_LBUTTONUP => {
+            // SAFETY: La tomó este hilo al pulsar, o no la tiene nadie.
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        WM_MOUSEMOVE if wparam.0 & LEFT_HELD == 0 => {
+            push(Event::Unheld(hwnd));
+        }
+        _ => {}
+    }
     if let Some(result) = pointer_message(hwnd, message, wparam, lparam) {
         return result;
     }
     match message {
+        WM_LBUTTONDOWN => {
+            // Para seguir un icono que se arrastra fuera de la barra.
+            // SAFETY: Ventana de este hilo.
+            unsafe { SetCapture(hwnd) };
+            let (x, y) = position(lparam);
+            push(Event::Press(hwnd, x, y))
+        }
         WM_APPBAR => match wparam.0 as u32 {
             ABN_POSCHANGED => push(Event::Place(hwnd)),
             ABN_FULLSCREENAPP => {

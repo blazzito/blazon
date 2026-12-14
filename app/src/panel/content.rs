@@ -3,8 +3,9 @@
 use std::array;
 
 use blazon_config::WidgetKind;
-use blazon_core::calendar::Date;
+use blazon_core::{Rect, calendar::Date};
 use blazon_win::{
+    desktops::Space,
     media::{Media, MediaCommand},
     mixer::{AppVolume, Output},
     system::Usage,
@@ -28,6 +29,8 @@ pub enum Kind {
     Connections,
     Calendar,
     Tray,
+    /// Los escritorios virtuales.
+    Desktops,
     /// Añadir y mover widgets; lo demás se hace sobre ellos.
     Widgets,
 }
@@ -45,6 +48,9 @@ pub struct Data {
     /// Meses que se ha alejado del actual.
     pub month: i32,
     pub tray: Vec<TrayIcon>,
+    pub spaces: Vec<Space>,
+    /// Lo que ocupan todos los monitores juntos.
+    pub screen: Rect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +86,16 @@ pub enum Row {
     },
     Month(Box<Month>),
     Tray(Vec<TrayIcon>),
+    Space {
+        index: usize,
+        name: String,
+        detail: String,
+        current: bool,
+        /// Queda alguno si se quita.
+        removable: bool,
+        /// Para que la vista previa tenga su forma.
+        screen: Rect,
+    },
     Note(&'static str),
     Clock {
         time: String,
@@ -189,6 +205,10 @@ pub enum Command {
     Open(&'static str),
     Notifications,
     AddWidget(WidgetKind),
+    /// Pasar a ese escritorio virtual.
+    Desktop(usize),
+    NewDesktop,
+    RemoveDesktop(usize),
     /// De la ventana de ajustes.
     Act(Act),
     /// Cierra el panel.
@@ -201,6 +221,7 @@ pub fn cards(kind: Kind, data: &Data) -> Vec<Card> {
         Kind::Connections => connections(data),
         Kind::Calendar => calendar(data),
         Kind::Tray => tray(data),
+        Kind::Desktops => desktops(data),
         Kind::Widgets => widgets(),
     }
 }
@@ -219,6 +240,33 @@ pub fn media(playing: Option<&Media>) -> Card {
         Row::Media(media.clone())
     });
     card("Reproduciendo", 0.85, vec![row])
+}
+
+fn desktops(data: &Data) -> Vec<Card> {
+    let space = |(index, space): (usize, &Space)| Row::Space {
+        index,
+        name: space.name.clone(),
+        detail: match space.windows.len() {
+            0 => "Vacío".into(),
+            1 => "1 ventana".into(),
+            count => format!("{count} ventanas"),
+        },
+        current: space.current,
+        removable: data.spaces.len() > 1,
+        screen: data.screen,
+    };
+    let spaces = data.spaces.iter().enumerate().map(space);
+    let new = Row::Choice {
+        symbol: '\u{E710}',
+        name: "Nuevo escritorio".into(),
+        detail: "",
+        active: false,
+        command: Some(Command::NewDesktop),
+    };
+    vec![
+        card("Escritorios", 0.0, spaces.collect()),
+        card("", 0.0, vec![new]),
+    ]
 }
 
 fn widgets() -> Vec<Card> {

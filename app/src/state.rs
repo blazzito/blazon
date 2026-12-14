@@ -18,6 +18,8 @@ pub struct State {
     pub time: String,
     pub date: String,
     pub desktops: Desktops,
+    /// Se arrastra una ventana o un icono: los escritorios se agrandan.
+    pub carrying: bool,
     pub network: Network,
     pub volume: Option<Level>,
     pub windows: Vec<Window>,
@@ -195,6 +197,7 @@ mod tests {
                 count: 1,
                 current: 0,
             },
+            carrying: false,
             network: Network::Offline,
             volume: None,
             windows: Vec::new(),

@@ -10,9 +10,11 @@ use anyhow::Result;
 use blazon_config::Launcher as Style;
 use blazon_core::{Edge, Rect, scale};
 use blazon_win::{
+    desktops,
     mixer::{self, Mixer},
     monitors::Monitor,
     system::Meter,
+    thumbnails::Thumbnail,
     tray::TrayIcon,
     wireless,
 };
@@ -70,10 +72,15 @@ pub enum Outcome {
     Tray(TrayIcon),
 }
 
+/// Qué ventana, y en qué escritorio de la lista.
+type Scene = (usize, HWND);
+
 pub struct Panel {
     // Se sueltan en este orden: superficie, desenfoque y ventana.
     canvas: Canvas,
     backdrop: Option<Backdrop>,
+    /// Lo que se ve en cada escritorio, del fondo a la ventana activa.
+    thumbnails: Vec<(Scene, Thumbnail)>,
     window: Window,
     kind: Kind,
     style: Style,
@@ -112,6 +119,7 @@ impl Panel {
         let mut panel = Self {
             canvas: gpu.canvas(window.hwnd(), (1, 1))?,
             backdrop,
+            thumbnails: Vec::new(),
             window,
             kind,
             style,
@@ -159,11 +167,17 @@ impl Panel {
         self.kind
     }
 
+    /// Al cerrarse no devolverá el foco: la ventana anterior puede estar en el
+    /// escritorio que se deja, y Windows volvería a él.
+    pub fn forget_previous(&mut self) {
+        self.previous = HWND::default();
+    }
+
     /// Devuelve el foco a quien lo tenía, si nadie lo ha tomado ya.
     pub fn close(self) {
         // SAFETY: Si la ventana anterior ya no existe, no hace nada.
         unsafe {
-            if GetForegroundWindow() == self.hwnd() {
+            if !self.previous.is_invalid() && GetForegroundWindow() == self.hwnd() {
                 let _ = SetForegroundWindow(self.previous);
             }
         }
@@ -186,6 +200,10 @@ impl Panel {
                 }
             }
             Kind::Calendar => self.data.usage = self.meter.read(),
+            Kind::Desktops => {
+                self.data.spaces = desktops::spaces();
+                self.data.screen = desktops::screen();
+            }
             Kind::Tray | Kind::Widgets => {}
         }
         self.ticks += 1;
@@ -256,6 +274,9 @@ impl Panel {
             | Command::Open(_)
             | Command::Notifications
             | Command::AddWidget(_)
+            | Command::Desktop(_)
+            | Command::NewDesktop
+            | Command::RemoveDesktop(_)
             | Command::Act(_)
             | Command::Done => {}
         }
@@ -416,6 +437,7 @@ impl Panel {
         self.place(gpu, width)?;
         let hidden = self.layout.height - self.rect.height();
         self.scroll = self.scroll.clamp(0, hidden.max(0));
+        self.show_thumbnails();
 
         let opacity = if self.style.blur && self.backdrop.is_none() {
             1.0
@@ -444,6 +466,63 @@ impl Panel {
                     .draw(gpu, painter, state.skin(), self.scroll, self.hover)
             })
         })
+    }
+
+    /// Coloca las miniaturas de las ventanas en la vista previa de su escritorio.
+    fn show_thumbnails(&mut self) {
+        if self.kind != Kind::Desktops {
+            return;
+        }
+        let screen = self.data.screen;
+        let mut scenes: Vec<(Scene, Rect)> = Vec::new();
+        for (index, space) in self.data.spaces.iter().enumerate() {
+            scenes.push(((index, desktops::wallpaper()), screen));
+            let placed = space.windows.iter().rev();
+            scenes.extend(placed.filter_map(|&(hwnd, place)| Some(((index, hwnd), place?))));
+        }
+        // El orden en que se crean es el orden en que se tapan.
+        let known = self.thumbnails.iter().map(|(scene, _)| *scene);
+        if !known.eq(scenes.iter().map(|(scene, _)| *scene)) {
+            let owner = self.window.hwnd();
+            let made = scenes.iter().filter_map(|&(scene, _)| {
+                let thumbnail = Thumbnail::new(owner, scene.1)?;
+                Some((scene, thumbnail))
+            });
+            self.thumbnails = made.collect();
+        }
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: self.rect.width(),
+            bottom: self.rect.height(),
+        }
+        .inset(self.px(1));
+        let previews: Vec<Rect> = self.layout.previews().collect();
+        for (scene, thumbnail) in &self.thumbnails {
+            let place = scenes.iter().find(|(other, _)| other == scene);
+            let (Some(&(_, place)), Some(&preview)) = (place, previews.get(scene.0)) else {
+                continue;
+            };
+            let preview = Rect {
+                top: preview.top - self.scroll,
+                bottom: preview.bottom - self.scroll,
+                ..preview
+            };
+            let x = |x| preview.left + (x - screen.left) * preview.width() / screen.width().max(1);
+            let y = |y| preview.top + (y - screen.top) * preview.height() / screen.height().max(1);
+            let area = Rect {
+                left: x(place.left),
+                top: y(place.top),
+                right: x(place.right),
+                bottom: y(place.bottom),
+            };
+            let limits = Rect {
+                top: preview.top.max(whole.top),
+                bottom: preview.bottom.min(whole.bottom),
+                ..preview
+            };
+            thumbnail.show(area, limits);
+        }
     }
 
     /// Junto a la barra y centrado en el elemento, sin salirse del monitor.

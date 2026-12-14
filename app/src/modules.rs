@@ -34,6 +34,8 @@ pub enum Content {
 pub enum Action {
     Launcher,
     Desktop(usize),
+    /// La vista previa de todos.
+    Desktops,
     App(String),
     Tray,
     Network,
@@ -71,12 +73,15 @@ pub fn warning() -> Item {
 }
 
 fn workspaces(state: &State) -> Vec<Item> {
-    (0..state.desktops.count)
+    // Con uno solo no hay nada que señalar.
+    let count = Some(state.desktops.count).filter(|&count| count > 1);
+    (0..count.unwrap_or(0))
         .map(|index| Item {
             content: Content::Dot,
             action: Action::Desktop(index),
             active: index == state.desktops.current,
         })
+        .chain([glyph('\u{E7C4}', Action::Desktops)])
         .collect()
 }
 

@@ -274,6 +274,10 @@ impl Widgets {
         self.list.iter().try_for_each(Widget::raise)
     }
 
+    pub fn rects(&self) -> Vec<Rect> {
+        self.list.iter().map(Widget::rect).collect()
+    }
+
     /// Apunta uno nuevo en un hueco de `area`; falta volver a crearlos.
     pub fn add(&mut self, kind: WidgetKind, number: usize, monitor: Monitor, area: Rect) {
         let taken: Vec<Rect> = self.list.iter().map(Widget::rect).collect();

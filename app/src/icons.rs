@@ -84,6 +84,11 @@ impl Icons {
         any
     }
 
+    /// Su icono ha cambiado: se pedirá otra vez.
+    pub fn forget(&self, app: &str) {
+        self.slots.borrow_mut().retain(|(known, _), _| known != app);
+    }
+
     /// `upload` lleva los píxeles a la superficie la primera vez que se usan.
     pub fn get(
         &self,
